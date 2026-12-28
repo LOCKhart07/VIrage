@@ -64,6 +64,7 @@ fn pci_name(ids: &str, vendor: u32, device: u32) -> Option<String> {
 /// One GPU from its folder below `/sys/bus/pci/devices`.
 fn gpu(dir: &Path) -> Option<GpuInfo> {
     let hex = |file: &str| u32::from_str_radix(read(dir.join(file))?.trim_start_matches("0x"), 16).ok();
+    // 0 where the driver has no such file: the report then names no size.
     let mib = |file: &str| read(dir.join(file)).and_then(|v| v.parse::<u64>().ok()).map_or(0, |b| b >> 20);
     let (vendor_id, device_id) = (hex("vendor")?, hex("device")?);
     let name = hex("revision")

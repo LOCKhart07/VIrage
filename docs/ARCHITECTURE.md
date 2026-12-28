@@ -340,6 +340,12 @@ triggered in the reference's logs (known limit, `docs/AUDIT.md`).
 | game settings | the title's settings manager, read only, at the start and at the end of the measurement (see below) |
 | system | OS build, CPU, cores, RAM, every hardware GPU with its exact driver version (registry, DXGI) |
 
+The table and the sections below describe Windows. On Linux memory and
+background load come from `/proc`, and frame generation, video memory, GPU
+load and the game settings are recorded as unavailable. A run document names
+its system in `measurement.platform` (absent on Windows) and carries that
+system's `definitions`; the verifier compares it with those, on any system.
+
 **Frame generation without a hook.** `dxgi.dll` logs `Present_Start`
 (event 42) and `PresentMultiplaneOverlay_Start` (event 55) for every
 present, provider `Microsoft-Windows-DXGI`. VIrage runs a real-time

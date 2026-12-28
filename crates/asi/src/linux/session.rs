@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use virage_model::config::{Config, SHIPPED_INI};
+use virage_model::config::{Config, OverlayMode, SHIPPED_INI};
 use virage_model::reasons;
 use virage_model::report::{BuildInfo, SystemInfo};
 
@@ -144,7 +144,31 @@ fn session_config(
         warnings.push("auto_start and exit_after_run are not available on this port: ignored".to_owned());
         (c.auto_start, c.exit_after_run) = (false, false);
     }
+    // Not there on this port: its key is in its own settings, and there is
+    // no overlay window and no sound.
+    c.hotkey_name.clear();
+    c.overlay = OverlayMode::Off;
+    c.beep = false;
     c
+}
+
+/// The frame stamp the title took last and VIrage's clock right after it are
+/// readings of the same clock: at most `limit` ticks apart, never reversed.
+/// Another start or another rate would put them far apart.
+fn same_clock(stamp: u64, now: u64, limit: u64) -> bool {
+    now.checked_sub(stamp).is_some_and(|age| age <= limit)
+}
+
+/// Whether the frame times can be read with VIrage's clock. A frame may take
+/// long just now, so it is tried for two seconds.
+fn clock_agrees(rt: &Runtime) -> bool {
+    (0..20).any(|n| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let stamp = rt.title.engine_qpc();
+        same_clock(stamp, runtime::qpc_now(), rt.qpc_freq / 2)
+    })
 }
 
 /// What stays the same for every series of the session.
@@ -167,11 +191,13 @@ impl Fixed {
             warn!("start ignored: the world is not live (menu, pause or loading)");
             return ui::toast("VIrage: not in the game world", 4_000);
         }
+        if !clock_agrees(rt) {
+            error!("start refused: the title's frame stamps do not follow this clock, so frame times would be wrong");
+            return ui::toast("VIrage cannot measure here. See VIrage.log", 6_000);
+        }
         match self.context(configure) {
             Ok(mut ctx) => {
                 info!("route {} ({} run(s))", ctx.config.route.display(), ctx.config.run_plan().len());
-                // Gone within the second the background is sampled before the
-                // flight and the flight's own warm-up.
                 ui::toast("VIrage: starting. Press the key again to cancel", 2_000);
                 hooks::open();
                 worker::run_passes(&mut ctx, rt, hotkey);
@@ -252,6 +278,18 @@ mod tests {
         let c = session_config(None, |_| None, |_| {}, &mut warnings);
         assert_eq!(c.route, Path::new(r"routes\city_60s.flight"));
         assert!(warnings.is_empty(), "{warnings:?}");
+        // What this port does not have is not in the run's settings either.
+        let j = virage_model::report::config_json(&c);
+        assert_eq!((j["hotkey"].as_str(), j["overlay"].as_str(), j["beep"].as_bool()), (Some(""), Some("off"), Some(false)));
+    }
+
+    #[test]
+    fn a_title_on_another_clock_is_noticed() {
+        let hour = 3600 * 10_000_000_u64;
+        assert!(same_clock(hour, hour + 166_667, 5_000_000));
+        assert!(!same_clock(hour, hour - 1, 5_000_000), "the stamp lies ahead");
+        assert!(!same_clock(hour, hour * 100, 5_000_000), "nanoseconds against 100 ns ticks");
+        assert!(!same_clock(0, hour, 5_000_000), "no frame yet");
     }
 
     #[test]

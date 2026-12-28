@@ -29,6 +29,7 @@ use crate::analysis;
 use crate::background;
 use crate::folder;
 use crate::framegen::FrameGenCheck;
+use crate::platform::Platform;
 use crate::report::{self, CSV_HEADER, FrameSample, RouteInfo, canonical_report, sha256_hex, validate_run};
 use crate::route::{ArcSpline, FlightRoute, SHIPPED_ROUTES};
 use crate::series;
@@ -826,7 +827,7 @@ fn definition_member_present(key: &str, doc: &Value) -> bool {
 /// has this version's text, and it lacks only the definitions of members it
 /// does not have either (members added later in the same version, such as
 /// `overlay` or `capture_qpc_window`: an older document has neither). The
-/// `background` text is the one for the document's own columns.
+/// `background` text of a Windows document is the one for its own columns.
 fn definitions_match(stored: &Value, want: &Value, doc: &Value) -> bool {
     let (Some(s), Some(w)) = (stored.as_object(), want.as_object()) else {
         return false;
@@ -834,7 +835,7 @@ fn definitions_match(stored: &Value, want: &Value, doc: &Value) -> bool {
     // `None`: no background load at all, so any version may have written it.
     let columns = doc.pointer("/background/columns").and_then(Value::as_array).map(Vec::len);
     let same = |k: &String, text: &Value| {
-        if k != "background" {
+        if k != "background" || Platform::of(doc) != Some(Platform::Windows) {
             return w.get(k) == Some(text);
         }
         background::COLUMN_COUNTS
@@ -860,12 +861,14 @@ fn check_constants(v: &mut Verification, doc: &Value) {
         );
         return;
     }
+    // An unknown system fails the comparison of `measurement`, which names it.
+    let platform = Platform::of(doc).unwrap_or_default();
     let mut bad: Vec<&str> = Vec::new();
-    if !definitions_match(&doc["definitions"], &report::definitions_json(), doc) {
+    if !definitions_match(&doc["definitions"], &report::definitions_json(platform), doc) {
         bad.push("definitions");
     }
     bad.extend([
-        ("measurement", &doc["measurement"], report::measurement_json()),
+        ("measurement", &doc["measurement"], report::measurement_json(platform)),
         ("cold_cache.spike_ms", &doc["cold_cache"]["spike_ms"], json!(analysis::COMPILE_SPIKE_MS)),
         ("cold_cache.early_window_s", &doc["cold_cache"]["early_window_s"], json!(analysis::EARLY_WINDOW_MS / 1000.0)),
         ("cold_cache.warmup_settle_s", &doc["cold_cache"]["warmup_settle_s"], json!(analysis::WARMUP_SETTLE_MS / 1000.0)),
@@ -1124,7 +1127,7 @@ fn check_frame_generation(v: &mut Verification, doc: &Value, rows: u64) {
         v.add("frame_generation", false, "frame_generation member malformed");
         return;
     };
-    let recomputed = fg.to_json();
+    let recomputed = fg.to_json(Platform::of(doc).unwrap_or_default());
     if !json_close(&recomputed, &doc["frame_generation"]) {
         v.add("frame_generation", false, "stored ratio / multiplier / verdict differ from the stored counts");
         return;
@@ -1600,7 +1603,7 @@ pub(crate) mod tests {
     #[test]
     fn a_document_without_a_later_member_keeps_its_definitions_valid() {
         let doc = sample_report(1, 60.0, true).to_json(&Config::default());
-        let want = report::definitions_json();
+        let want = report::definitions_json(Platform::Windows);
         assert!(definitions_match(&doc["definitions"], &want, &doc));
         // Written before `overlay` existed: neither the member nor its definition.
         let mut older = doc.clone();
@@ -1913,7 +1916,7 @@ pub(crate) mod tests {
         // the CSV header line written at the time.
         let mut doc = base.clone();
         let rows = doc["frames"].as_u64().unwrap();
-        doc["frame_generation"] = FrameGenCheck::measured(rows * 2, 1, rows).to_json();
+        doc["frame_generation"] = FrameGenCheck::measured(rows * 2, 1, rows).to_json(Platform::Windows);
         doc["integrity"]["report_sha256"] = serde_json::json!(report::report_sha256(&doc));
         fails(&doc.to_string(), &csv, Some(route.as_bytes()), "csv_meta");
         // The story introduction (audit MJ-2): a run claimed as flown during
@@ -2245,7 +2248,7 @@ pub(crate) mod tests {
     fn an_older_document_keeps_its_own_background_text() {
         let (json_text, _csv, _route) = honest_run(0);
         let doc: Value = serde_json::from_str(&json_text).unwrap();
-        let want = report::definitions_json();
+        let want = report::definitions_json(Platform::Windows);
         let docs = background::COLUMN_COUNTS.map(|n| {
             let mut d = doc.clone();
             crate::background::tests::with_columns(&mut d["background"], n);
@@ -2271,7 +2274,7 @@ pub(crate) mod tests {
     fn definitions_match_checks_nested_and_grouped_members() {
         let (json_text, _csv, _route) = honest_run(0);
         let doc: Value = serde_json::from_str(&json_text).unwrap();
-        let want = report::definitions_json();
+        let want = report::definitions_json(Platform::Windows);
         // Every definition key of the current version maps to an actual member
         // present in a fresh run document.
         for key in want.as_object().unwrap().keys() {

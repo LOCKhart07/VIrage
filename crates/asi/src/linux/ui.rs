@@ -3,11 +3,12 @@
 //! toasts. There is no overlay window and no sound.
 //!
 //! A toast is drawn into the title's frames, so none is shown from the start
-//! of a flight to its end, and the last one before it has gone by then.
+//! of a flight to its end, and a flight waits for the last one before it to
+//! go ([`message_left`]).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use virage_model::config::{Config, OverlayMode};
@@ -20,6 +21,8 @@ pub type Toast = Box<dyn Fn(&str, u32) + Send + Sync>;
 
 static TOAST: OnceLock<Toast> = OnceLock::new();
 static TOGGLE: AtomicBool = AtomicBool::new(false);
+/// When the last toast is gone.
+static MESSAGES_END: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The player's key: starts a series, or cancels the one that flies.
 pub fn request_toggle() {
@@ -33,7 +36,16 @@ pub(crate) fn set_toast(toast: Toast) {
 pub(crate) fn toast(msg: &str, ms: u32) {
     if let Some(t) = TOAST.get() {
         t(msg, ms);
+        let gone = Instant::now() + Duration::from_millis(ms.into());
+        let mut end = MESSAGES_END.lock().unwrap_or_else(PoisonError::into_inner);
+        *end = (*end).max(Some(gone));
     }
+}
+
+/// How long a toast stays on the screen from now on.
+pub(crate) fn message_left() -> Duration {
+    let end = *MESSAGES_END.lock().unwrap_or_else(PoisonError::into_inner);
+    end.map_or(Duration::ZERO, |end| end.saturating_duration_since(Instant::now()))
 }
 
 pub(crate) struct Hotkey;
@@ -58,7 +70,7 @@ pub(crate) fn set_folder_failed() {
 }
 
 pub(crate) fn set_pause(next: usize, pause: Duration) {
-    // Gone before the next flight starts.
+    // Gone before the pause is over.
     if pause >= Duration::from_secs(3) {
         toast(&format!("VIrage: run {} starts soon", next + 1), 2_000);
     }
@@ -126,6 +138,15 @@ impl Tally {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_flight_waits_for_the_longest_toast() {
+        set_toast(Box::new(|_, _| {}));
+        toast("long", 60_000);
+        toast("short", 1_000);
+        let left = message_left();
+        assert!(left > Duration::from_secs(50) && left <= Duration::from_secs(60), "{left:?}");
+    }
 
     #[test]
     fn the_last_toast_sums_up_the_valid_measured_runs() {

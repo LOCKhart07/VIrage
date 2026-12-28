@@ -3,8 +3,9 @@
 //! `virage_model::background` for the report side and the verdict).
 //!
 //! Privacy by construction: the only per-process files read are this
-//! process's own. Of the others only the count is taken; nothing that could
-//! name one is opened.
+//! process's own and, to leave the kernel's threads out of the count, the
+//! numbers of process 2. Of the others only the count is taken; nothing that
+//! could name one is opened.
 //!
 //! Sources: `/proc/stat` and `/proc/self/stat` (CPU), `/proc/meminfo` and
 //! `/proc/self/statm` (RAM). The kernel offers no total of the other
@@ -70,10 +71,27 @@ fn own_ram_mib() -> Option<f64> {
     Some(pages * page as f64 / (1024.0 * 1024.0))
 }
 
-/// Processes running now except `excluded`: a count only.
+/// The kernel's own threads, which `/proc` lists like processes: process 2,
+/// which starts all of them, and its children. None in a container, where
+/// process 2 is a program: only a kernel thread has no memory of its own.
+/// `None` when the kernel does not list children.
+fn kernel_threads() -> Option<Vec<u32>> {
+    match std::fs::read_to_string("/proc/2/statm") {
+        Ok(memory) if memory.split_ascii_whitespace().all(|n| n == "0") => {}
+        _ => return Some(Vec::new()),
+    }
+    let children = std::fs::read_to_string("/proc/2/task/2/children").ok()?;
+    children.split_ascii_whitespace().map(|p| p.parse().ok()).chain([Some(2)]).collect()
+}
+
+/// Processes running now except the kernel's own threads and `excluded`: a
+/// count only.
 pub fn process_count(excluded: &[u32]) -> Option<u32> {
+    let kernel = kernel_threads()?;
     let pids = std::fs::read_dir("/proc").ok()?.flatten();
-    let others = pids.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok()).filter(|p| !excluded.contains(p));
+    let others = pids
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|p| !excluded.contains(p) && !kernel.contains(p));
     Some(others.count() as u32)
 }
 
@@ -121,7 +139,7 @@ impl Sampler {
         let own = own_ram_mib()?;
         let s = Sample {
             t_s,
-            process_count: process_count(&[std::process::id()])?,
+            process_count: process_count(&[std::process::id()]),
             ram_other_mib: (total - available - own).max(0.0),
             ram_game_mib: own,
             ram_available_mib: available,
@@ -205,6 +223,22 @@ mod tests {
     }
 
     #[test]
+    fn the_count_has_this_process_and_none_of_the_kernels_threads() {
+        // Programs have a command line, the kernel's threads have none.
+        let programs = || {
+            let pids = std::fs::read_dir("/proc").unwrap().flatten().filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok());
+            pids.filter(|e| std::fs::read(e.path().join("cmdline")).is_ok_and(|c| !c.is_empty())).count() as i64
+        };
+        let Some(all) = process_count(&[]) else {
+            return assert!(!std::path::Path::new("/proc/2/task/2/children").exists());
+        };
+        // Other processes start and end between the readings.
+        assert!((i64::from(all) - programs()).abs() <= 20, "{all} counted, {} programs", programs());
+        let threads = kernel_threads().unwrap();
+        assert!(!threads.contains(&std::process::id()) && !threads.contains(&1));
+    }
+
+    #[test]
     fn a_run_is_sampled_once_a_second_with_real_values() {
         let mut s = Sampler::new(None);
         assert!(s.sample(0.0).is_none(), "no interval was started");
@@ -224,7 +258,7 @@ mod tests {
         }
         let load = s.finish();
         let base = load.baseline.expect("baseline");
-        assert!(base.cpu_game_pct > 0.0 && base.ram_game_mib > 1.0 && base.process_count > 1, "{base:?}");
+        assert!(base.cpu_game_pct > 0.0 && base.ram_game_mib > 1.0, "{base:?}");
         assert!(base.ram_available_mib > 0.0 && load.ram_total_mib > base.ram_available_mib);
         assert_eq!(load.samples.iter().map(|x| x.t_s).collect::<Vec<_>>(), [1.0, 2.1]);
         assert!(load.samples.iter().all(|x| x.gpu_other_pct.is_none() && x.vram_other_mib.is_none()));

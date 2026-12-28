@@ -5,6 +5,7 @@
 //! working set and the private commit (`K32GetProcessMemoryInfo`). Read-only
 //! queries; nothing in the title's render path is touched.
 
+use virage_model::platform::Platform;
 use virage_model::report::{TELEMETRY_INTERVAL_S, Telemetry, TelemetrySample};
 
 use crate::sysinfo::{Adapter, Dxgi};
@@ -34,7 +35,7 @@ pub fn process_memory() -> Option<(f64, f64)> {
 pub use crate::linux::process_memory;
 
 /// What reads the process's memory.
-const PROCESS_SOURCE: &str = if cfg!(windows) { "psapi" } else { "procfs" };
+const PROCESS_SOURCE: &str = Platform::HOST.memory_source();
 
 /// Collects the samples of one run.
 pub struct Sampler {

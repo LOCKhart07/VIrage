@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use virage_model::background::BackgroundLoad;
 use virage_model::config::{Config, RunKind, SHIPPED_INI};
 use virage_model::framegen::FrameGenCheck;
+use virage_model::platform::Platform;
 use virage_model::reasons;
 use virage_model::report::{
     BuildInfo, Integrity, OverlayRecord, QpcWindow, RouteInfo, RunReport, SnapshotEntry,
@@ -604,6 +605,7 @@ impl Context {
         let mut notes = self.notes.clone();
         notes.extend(result.notes.iter().cloned());
         RunReport {
+            platform: Platform::HOST,
             run_index: result.kind.index(),
             is_warmup_run: result.kind == RunKind::Prewarm,
             // The whole series' measured runs, also when the runner flies
@@ -990,6 +992,11 @@ mod ui {
         overlay::ensure_hidden();
     }
 
+    /// The overlay is a window of its own: no message is in the title's frames.
+    pub(super) fn message_left() -> Duration {
+        Duration::ZERO
+    }
+
     /// After a failed setup the hotkey still answers: the failure sound, a log
     /// line and the overlay's failure panel, so a press is never silent.
     pub(super) fn inactive_loop(hotkey: &mut Hotkey, key_name: &str, beep_on: bool, why: &str) {
@@ -1153,6 +1160,10 @@ mod ui {
     }
 
     pub(super) fn ensure_overlay_hidden() {}
+
+    pub(super) fn message_left() -> Duration {
+        Duration::ZERO
+    }
 
     pub(super) fn inactive_loop(_hotkey: &mut Hotkey, _key_name: &str, _beep_on: bool, _why: &str) {}
 
@@ -2290,8 +2301,9 @@ fn fly(ctx: &Context, rt: &'static Runtime, dir: &Path, kind: RunKind, index: us
     if let Err(e) = &trace {
         warn!("frame-generation check: {}", e.status());
     }
+    let message_gone = pause_between(ui::message_left().as_secs_f64(), hotkey);
     background.prime();
-    if !pause_between(BASELINE.as_secs_f64(), hotkey) {
+    if !(message_gone && pause_between(BASELINE.as_secs_f64(), hotkey)) {
         if STOP.load(Ordering::Relaxed) {
             return Flown::Skipped(reasons::UNLOADED.into());
         }
