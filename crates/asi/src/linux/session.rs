@@ -16,6 +16,7 @@ use super::hooks;
 use super::memory::{self, Access};
 use super::ui::{self, Hotkey, Toast};
 use crate::image::{self, BuildCheck, Probe, Process};
+use crate::presents::{self, PicturesSent};
 use crate::runtime::{self, Runtime};
 use crate::settings::Reader;
 use crate::worker::{self, Context, Paths, STOP, file_name_of, file_sha256};
@@ -34,6 +35,8 @@ pub struct Port {
     pub module: PathBuf,
     pub memory: Box<dyn Access>,
     pub toast: Toast,
+    /// Its running total of pictures sent to the screen.
+    pub pictures_sent: PicturesSent,
 }
 
 /// A verified title with its runtime in place.
@@ -65,6 +68,7 @@ impl Session {
         // globals checked out.
         let access = unsafe { crate::game::Title::new(img.base, check.startup_ready(), check.idle_ready()) };
         let rt = runtime::init(access)?;
+        presents::set_counter(port.pictures_sent);
         Ok(Self { port: port.name, data_dir: port.data_dir, module: port.module, check, rt })
     }
 
@@ -230,7 +234,7 @@ impl Fixed {
         let route = passes[0].clone();
         let mut notes: Vec<String> = warnings.iter().map(|w| format!("config: {w}")).collect();
         notes.push(format!(
-            "flown in {} on Linux: its upscaler and frame generation are not checked, and GPU load and video memory are not sampled",
+            "flown in {} on Linux: its upscaler is not checked, and GPU load and video memory are not sampled",
             self.port
         ));
         if !worker::is_track(&config) {
@@ -322,6 +326,7 @@ mod tests {
             module: PathBuf::new(),
             memory: Box::new(crate::testmem::OwnProcess),
             toast: Box::new(|_, _| {}),
+            pictures_sent: Box::new(|| None),
         };
         let e = Session::prepare(port).err().expect("no title is mapped there");
         assert!(e.contains(title::BUILD_NAME), "{e}");

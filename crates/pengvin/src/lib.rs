@@ -97,6 +97,7 @@ impl NativeMod for Virage {
             module: Path::new(host.mod_dir()).join(LIBRARY),
             memory: Box::new(TitleMemory { memory: host.memory(), regions: host.raw().regions }),
             toast: Box::new(move |text, ms| host.toast(text, ms)),
+            pictures_sent: Box::new(move || host.pictures_sent()),
         })?;
         for (site, callback) in [(COMMIT_RENDERED_FRAME, on_camera as HookCallback), (SCR_THREAD_UPDATE_ALL, on_script)] {
             // SAFETY: the build check just matched the entry's bytes, whole

@@ -341,7 +341,9 @@ triggered in the reference's logs (known limit, `docs/AUDIT.md`).
 | system | OS build, CPU, cores, RAM, every hardware GPU with its exact driver version (registry, DXGI) |
 
 The table and the sections below describe Windows. On Linux memory and
-background load come from `/proc`, and frame generation, video memory, GPU
+background load come from `/proc`, frame generation from the port's own total
+of pictures sent to the screen (read at every title frame; the difference
+between the two edges of the measured window counts), and video memory, GPU
 load and the game settings are recorded as unavailable. A run document names
 its system in `measurement.platform` (absent on Windows) and carries that
 system's `definitions`; the verifier compares it with those, on any system.

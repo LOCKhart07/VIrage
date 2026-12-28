@@ -568,7 +568,7 @@
         "frame_generation_check": {
           "enum": [
             "etw_dxgi_present_events",
-            "none"
+            "port_picture_count"
           ],
           "description": "how the frame-generation check counts (see frame_generation)"
         },
@@ -993,13 +993,13 @@
         "method": {
           "enum": [
             "etw_dxgi_present_events",
-            "none"
+            "port_picture_count"
           ],
-          "description": "none = not counted (Linux)"
+          "description": "port_picture_count = the port's own total of the pictures it sent to the screen (Linux)"
         },
         "status": {
           "type": "string",
-          "description": "ok, or unavailable: <why> (no ETW rights, events lost, no presents seen, not measured)"
+          "description": "ok, or unavailable: <why> (no ETW rights, events lost, no presents seen, a port that does not count, not measured)"
         },
         "presented_frames": {
           "type": [
@@ -1007,14 +1007,15 @@
             "null"
           ],
           "minimum": 0,
-          "description": "presents of the busiest swap chain in (measure_start, measure_end]"
+          "description": "presents of the busiest swap chain in (measure_start, measure_end]; on Linux the pictures the port sent to the screen in it"
         },
         "swap_chains": {
           "type": [
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "swap chains that presented in the window; null on Linux, where the port's total does not tell them apart"
         },
         "title_frames": {
           "type": [

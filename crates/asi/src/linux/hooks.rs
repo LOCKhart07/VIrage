@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::presents;
 use crate::runtime::{self, Runtime, qpc_now};
 
 /// Nonzero while the hooks have work. The port checks it before it calls
@@ -51,6 +52,9 @@ impl Cost {
 /// As [`runtime::commit_frame`].
 pub unsafe fn camera(frame: usize) {
     let from = qpc_now();
+    if let Some(rt) = runtime::get() {
+        presents::note_frame(rt.title.engine_qpc());
+    }
     // SAFETY: the caller's.
     unsafe { runtime::commit_frame(frame) };
     CAMERA.add(qpc_now().saturating_sub(from));

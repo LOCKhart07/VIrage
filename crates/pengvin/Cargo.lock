@@ -166,7 +166,7 @@ dependencies = [
 [[package]]
 name = "pengvin-mod"
 version = "0.2.3"
-source = "git+https://git.gtahub.st/pengvin-community/pengvin-community-mods.git?rev=2fdfacc3e965d741a633420041038300e3e871b0#2fdfacc3e965d741a633420041038300e3e871b0"
+source = "git+https://git.gtahub.st/pengvin-community/pengvin-community-mods.git?rev=3ac2e95116dd43a9ccead78655bd0fb0a4f79d4c#3ac2e95116dd43a9ccead78655bd0fb0a4f79d4c"
 
 [[package]]
 name = "png"

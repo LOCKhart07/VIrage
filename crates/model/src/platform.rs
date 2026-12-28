@@ -39,7 +39,7 @@ impl Platform {
     pub fn frame_generation_method(self) -> &'static str {
         match self {
             Self::Windows => framegen::METHOD,
-            Self::Linux => "none",
+            Self::Linux => framegen::METHOD_PORT,
         }
     }
 
@@ -65,7 +65,7 @@ fn linux_definitions() -> Vec<(&'static str, Value)> {
         ("telemetry", json!(format!("Sampled every {TELEMETRY_INTERVAL_S} s during the measurement (samples after the last measured frame are left out), from the kernel's /proc/self/status of this process: process_ram_mb = VmRSS (memory in RAM, file pages included), commit_mb = RssAnon + VmSwap (the process's own memory in RAM or swapped out; memory it reserved but never touched is not in it, so it is not Windows' private commit and the two are not comparable). vram_mb, shared_vram_mb and their budgets are null: video memory is not sampled. Every *_mb value is in MiB (2^20 bytes). *_peak_mb = maximum of the series."))),
         ("capture_qpc_window", json!("Monotonic measurement window under run.* (qpc_hz, capture_start_qpc_ticks, capture_end_qpc_ticks, capture_start_qpc_ns, capture_end_qpc_ns): external collectors align samples to the half-open interval [capture_start_qpc_ns, capture_end_qpc_ns). The clock is the one the port gives the title as its performance counter: CLOCK_MONOTONIC_RAW in ticks of 100 ns, checked against that clock before every series. Nanoseconds are derived from ticks and qpc_hz in 128-bit integer arithmetic. null when not recorded.")),
         ("overlay", json!("There is no status overlay on Linux: mode is always off. The port's own short messages are drawn into the title's frames, so a run starts only once the last one is gone and none is shown until the run is over: shown_while_measuring is always false. null = not recorded.")),
-        ("frame_generation", json!("Not checked on Linux: the presented pictures are not counted, so status is always unavailable and it is unknown whether pictures were generated. The title's own frames, which every statistic is made of, do not include generated ones.")),
+        ("frame_generation", json!(format!("Pictures the port sent to the screen in the measured window, generated ones included, divided by the title frames of the window (CSV rows). The port keeps the running total itself; VIrage reads it at every title frame and takes the difference between the two edges of the window. ratio >= {} = generated pictures (fg_detected), multiplier_est = round(ratio). swap_chains is null: the total does not tell them apart. status = unavailable when the port does not count its pictures.", framegen::FG_RATIO_THRESHOLD))),
         ("background", json!(background_definition())),
     ]
 }

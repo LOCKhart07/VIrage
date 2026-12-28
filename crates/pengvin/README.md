@@ -33,10 +33,11 @@ again after the flight. The log gives what they cost during each series.
 
 The reports say so where it applies:
 
-- Frame generation: the mod interface does not count shown frames, so no run
-  can be sealed as a validated preset.
+- Frame generation, before mod interface 1.12: older versions do not count the
+  pictures sent to the screen.
 - The title's graphics settings: PengVIn patches the functions that apply
-  them, so the build check of the settings reader keeps it off.
+  them, so the build check of the settings reader keeps it off and no run can
+  be sealed as a validated preset.
 - The upscaler in use, GPU load and video memory.
 - `auto_start`, `exit_after_run`, the overlay window, beeps and snapshots are
   not available.

@@ -2256,7 +2256,7 @@ fn frame_generation_check(trace: &Result<PresentTrace, TraceError>, result: &Run
             c.dropped, c.lost
         ));
     }
-    FrameGenCheck::measured(c.presented, c.swap_chains, result.frames.len() as u64)
+    c.check(result.frames.len() as u64)
 }
 
 /// Flies one run. Everything that allocates, enumerates or starts a session
