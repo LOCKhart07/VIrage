@@ -181,7 +181,7 @@ pub fn write_rgb_snapshot(
 
 /// Captures this process's own foreground client window non-invasively (no
 /// DXGI/D3D12 hook) and writes `<dir>/<stem>_snap_<nn>.png`.
-#[cfg(feature = "interactive")]
+#[cfg(all(windows, feature = "interactive"))]
 pub fn capture_and_write(
     dir: &Path,
     stem: &str,
@@ -193,7 +193,7 @@ pub fn capture_and_write(
     write_rgb_snapshot(dir, stem, pose_index, t_s, sw, sh, &rgb)
 }
 
-#[cfg(not(feature = "interactive"))]
+#[cfg(not(all(windows, feature = "interactive")))]
 pub fn capture_and_write(
     _dir: &Path,
     _stem: &str,
@@ -203,7 +203,7 @@ pub fn capture_and_write(
     Err("headless_disabled".to_owned())
 }
 
-#[cfg(feature = "interactive")]
+#[cfg(all(windows, feature = "interactive"))]
 mod win {
     use std::ffi::c_void;
 

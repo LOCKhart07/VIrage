@@ -46,15 +46,21 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::background as bg;
+#[cfg(windows)]
 use crate::boot::{self, BootTiming};
 use crate::engine::{Engine, Phase, Plan, RestoreAck, RunResult};
 use crate::envlock::EnvTarget;
-use crate::image::{self, BuildCheck, Process};
+#[cfg(windows)]
+use crate::image::BuildCheck;
+use crate::image::{self, Process};
 use crate::presents::{PresentTrace, TraceError};
 use crate::runtime::{self, Runtime};
 use crate::settings::Reader;
-use crate::sysinfo::{self, Dxgi};
+#[cfg(windows)]
+use crate::sysinfo;
+use crate::sysinfo::Dxgi;
 use crate::telemetry::Sampler;
+#[cfg(any(windows, test))]
 use crate::title;
 use crate::{error, info, log, warn};
 
@@ -84,11 +90,15 @@ const PRESENT_COUNT_WAIT: Duration = Duration::from_secs(3);
 
 /// Lowers the calling thread below the title's threads (samplers, ETW
 /// consumer): they must never compete with the frames being measured.
+#[cfg(windows)]
 pub fn below_normal_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: the pseudo handle of the calling thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
+
+#[cfg(target_os = "linux")]
+pub use crate::linux::below_normal_priority;
 
 /// Where the mod lives and writes.
 #[derive(Clone, Debug)]
@@ -100,6 +110,7 @@ pub struct Paths {
     pub host_exe: PathBuf,
 }
 
+#[cfg(windows)]
 fn module_file_name(h: windows_sys::Win32::Foundation::HMODULE) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -119,6 +130,7 @@ fn module_file_name(h: windows_sys::Win32::Foundation::HMODULE) -> PathBuf {
 impl Paths {
     /// Paths of the module containing this code (the `.asi`) and of the
     /// process executable. Long and Unicode paths are handled natively.
+    #[cfg(windows)]
     pub fn detect() -> Self {
         use windows_sys::Win32::System::LibraryLoader::{
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
@@ -163,7 +175,7 @@ pub fn file_name_of(p: &Path) -> String {
 pub fn shown_dir(dir: &Path, root: &Path) -> String {
     match dir.strip_prefix(root) {
         Ok(rel) => rel.display().to_string(),
-        Err(_) => format!("...\\{}", file_name_of(dir)),
+        Err(_) => format!("...{}{}", std::path::MAIN_SEPARATOR, file_name_of(dir)),
     }
 }
 
@@ -555,7 +567,7 @@ impl Context {
                 .expect("non-static route always has a built ArcSpline");
             Arc::new(FlightPass::new(route, spline, env))
         };
-        #[cfg_attr(not(feature = "interactive"), allow(unused_mut))]
+        #[cfg_attr(not(all(windows, feature = "interactive")), allow(unused_mut))]
         let mut plan = Plan::from_pass(
             kind,
             pass,
@@ -563,7 +575,7 @@ impl Context {
             self.config.max_streaming_pause_ms,
             max_frames,
         );
-        #[cfg(feature = "interactive")]
+        #[cfg(all(windows, feature = "interactive"))]
         if self.config.proof_screenshots && kind != RunKind::Prewarm {
             plan.snapshot_times_s = if self.route.route.static_camera {
                 vec![0.0]
@@ -814,7 +826,7 @@ fn sleep(d: Duration) {
     std::thread::sleep(d);
 }
 
-#[cfg(feature = "interactive")]
+#[cfg(all(windows, feature = "interactive"))]
 mod ui {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -854,7 +866,7 @@ mod ui {
     }
 
     /// Edge-triggered hotkey, only while the title window has the focus.
-    pub(super) struct Hotkey {
+    pub(crate) struct Hotkey {
         vk: u16,
         down: bool,
     }
@@ -1088,7 +1100,10 @@ mod ui {
     }
 }
 
-#[cfg(not(feature = "interactive"))]
+#[cfg(target_os = "linux")]
+use crate::linux::ui;
+
+#[cfg(all(windows, not(feature = "interactive")))]
 mod ui {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -1099,7 +1114,7 @@ mod ui {
 
     use super::{Context, STOP, sleep};
 
-    pub(super) struct Hotkey;
+    pub(crate) struct Hotkey;
 
     impl Hotkey {
         pub(super) fn new(_vk: u16) -> Self {
@@ -1170,6 +1185,7 @@ mod ui {
     }
 }
 
+#[cfg(windows)]
 fn exit_process(code: u32) -> ! {
     // The port's own buffered writes, before the hard exit below (#98).
     match crate::pre_exit::run(code) {
@@ -1204,11 +1220,13 @@ fn exit_process(code: u32) -> ! {
 }
 
 /// Build without hotkey and overlay.
+#[cfg(windows)]
 const HEADLESS: bool = cfg!(not(feature = "interactive"));
 
 /// INI plus environment. The headless build takes `auto_start` from the
 /// environment only (#159): its DLL may stay in a port's mods folder, and
 /// whatever the INI says, a normal launch of the game is not a benchmark.
+#[cfg(windows)]
 fn with_environment(
     mut config: Config,
     headless: bool,
@@ -1227,6 +1245,7 @@ fn with_environment(
 ///
 /// Without `exit_after_run` there is no direct boot: the game would load the
 /// player's own save, run the story during the flight and may autosave (#159).
+#[cfg(windows)]
 fn standby_reason(config: &Config, headless: bool) -> Option<&'static str> {
     if !headless || boot::unattended(config) {
         return None;
@@ -1239,12 +1258,14 @@ fn standby_reason(config: &Config, headless: bool) -> Option<&'static str> {
 }
 
 /// [`standby_reason`] of this session.
+#[cfg(windows)]
 pub(crate) fn standby() -> Option<&'static str> {
     standby_reason(&session_config().0, HEADLESS)
 }
 
 /// The mapped callback can beat the worker. Both must see the same effective
 /// session even if the ini or environment changes during title mapping.
+#[cfg(windows)]
 pub(crate) fn session_config() -> &'static (Config, Vec<String>) {
     static SESSION: std::sync::OnceLock<(Config, Vec<String>)> = std::sync::OnceLock::new();
     SESSION.get_or_init(|| {
@@ -1261,6 +1282,7 @@ pub(crate) fn session_config() -> &'static (Config, Vec<String>) {
 }
 
 /// Entry of the worker thread.
+#[cfg(windows)]
 pub fn run() {
     // A gate set at load time (#131) fires on the title's start-up thread,
     // which suspends the other threads to patch: stay idle until it is done
@@ -1331,6 +1353,7 @@ pub fn run() {
     log::flush();
 }
 
+#[cfg(windows)]
 fn setup(
     paths: Paths,
     config: Config,
@@ -1603,6 +1626,7 @@ fn setup(
     Ok((ctx, rt))
 }
 
+#[cfg(windows)]
 fn main_loop(ctx: &mut Context, rt: &'static Runtime, hotkey: &mut ui::Hotkey) {
     let c = ctx.config.clone();
     ui::set_session_view(ctx, &c);
@@ -1717,7 +1741,7 @@ fn main_loop(ctx: &mut Context, rt: &'static Runtime, hotkey: &mut ui::Hotkey) {
 
 /// Flies every pass of the session, one series each, in order. A track
 /// pass's note goes into the documents of its own series only.
-fn run_passes(ctx: &mut Context, rt: &'static Runtime, hotkey: &mut ui::Hotkey) -> bool {
+pub(crate) fn run_passes(ctx: &mut Context, rt: &'static Runtime, hotkey: &mut ui::Hotkey) -> bool {
     // A one-pass track still goes through the loop: its pass note (track and
     // part hashes) belongs in its documents.
     if ctx.passes.len() <= 1 && !is_track(&ctx.config) {
@@ -2355,7 +2379,9 @@ fn fly(ctx: &Context, rt: &'static Runtime, dir: &Path, kind: RunKind, index: us
             rt.with_engine(|e| e.cancel(reasons::USER_ABORT));
         }
         if STOP.load(Ordering::Relaxed) {
-            rt.with_engine(|e| e.cancel(reasons::UNLOADED));
+            // The title is ending: no frame may come any more, not even for
+            // the restore a cancel would wait for.
+            rt.with_engine(|e| e.force_finish(reasons::UNLOADED));
         }
         if let Some(why) = runtime_fault(rt) {
             error!("{}: hook fault during run: {why}", kind.stem());
@@ -2477,10 +2503,12 @@ fn fly(ctx: &Context, rt: &'static Runtime, dir: &Path, kind: RunKind, index: us
             }
         }
         let upscalers = crate::upscaler::detect_loaded();
-        info!("{}: upscaler runtimes loaded (not proof of use) {}", kind.stem(), upscalers.short());
+        if let Some(u) = &upscalers {
+            info!("{}: upscaler runtimes loaded (not proof of use) {}", kind.stem(), u.short());
+        }
         let snapshots = if !c.proof_screenshots || kind == RunKind::Prewarm {
             SnapshotsRecord::disabled()
-        } else if cfg!(not(feature = "interactive")) || snapshot_failed.as_deref() == Some("headless_disabled") {
+        } else if cfg!(not(all(windows, feature = "interactive"))) || snapshot_failed.as_deref() == Some("headless_disabled") {
             SnapshotsRecord {
                 enabled: true,
                 status: "headless_disabled".to_owned(),
@@ -2517,14 +2545,14 @@ fn fly(ctx: &Context, rt: &'static Runtime, dir: &Path, kind: RunKind, index: us
                 qpc_window,
                 overlay: ui::overlay_record(run_id),
                 metrics_dir: None,
-                upscalers: Some(upscalers),
+                upscalers,
                 snapshots: Some(snapshots),
             },
         }));
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod standby_tests {
     use super::*;
 
@@ -2731,6 +2759,8 @@ mod tests {
         }
     }
 
+    // Windows paths: only there is `\` a separator.
+    #[cfg(windows)]
     #[test]
     fn paths_follow_the_module_name_including_unicode_folders() {
         let p = Paths::for_module(
@@ -2768,9 +2798,11 @@ mod tests {
         assert_eq!(load_route(&dir, &custom).unwrap_err(), r"route file not found: routes\my_route.flight");
         // Broken and oversized files are refused with the reason.
         std::fs::create_dir_all(dir.join("routes")).unwrap();
-        std::fs::write(dir.join(r"routes\my_route.flight"), "name x\nwp 0 0 0\n").unwrap();
-        assert!(load_route(&dir, &custom).unwrap_err().contains("my_route.flight"));
-        std::fs::write(dir.join(r"routes\my_route.flight"), vec![b'#'; (MAX_ROUTE_BYTES + 1) as usize]).unwrap();
+        let file = dir.join("routes").join("my_route.flight");
+        std::fs::write(&file, "name x\nwp 0 0 0\n").unwrap();
+        let broken = load_route(&dir, &custom).unwrap_err();
+        assert!(broken.contains("my_route.flight") && !broken.contains("not found"), "{broken}");
+        std::fs::write(&file, vec![b'#'; (MAX_ROUTE_BYTES + 1) as usize]).unwrap();
         let big = load_route(&dir, &custom).unwrap_err();
         assert!(big.contains("larger than") && !big.contains(&dir.display().to_string()), "{big}");
         let _ = std::fs::remove_dir_all(dir);
@@ -3156,8 +3188,10 @@ mod tests {
         // The log shows folders below the mod folder relative to it, others
         // by their name only.
         let root = out.parent().unwrap();
-        assert_eq!(shown_dir(&db, root), format!(r"results\{b}"));
-        assert_eq!(shown_dir(Path::new(r"E:\Runs\s1"), root), r"...\s1");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(shown_dir(&db, root), format!("results{sep}{b}"));
+        let elsewhere = if cfg!(windows) { r"E:\Runs\s1" } else { "/runs/s1" };
+        assert_eq!(shown_dir(Path::new(elsewhere), root), format!("...{sep}s1"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3230,7 +3264,7 @@ mod tests {
         assert!(decides_outcome(RunKind::Prewarm, false), "the prewarm-only process of the runner");
     }
 
-    #[cfg(feature = "interactive")]
+    #[cfg(all(windows, feature = "interactive"))]
     #[test]
     fn the_overlay_sums_up_the_series_at_its_end() {
         use super::ui::Tally;
@@ -3468,11 +3502,11 @@ mod tests {
         let ctx = context(&dir, config);
         std::fs::write(dir.join(&ctx.route.file_name), &ctx.route.bytes).unwrap();
         let mut sim = Sim::new();
-        #[cfg_attr(feature = "interactive", allow(unused_mut))]
+        #[cfg_attr(all(windows, feature = "interactive"), allow(unused_mut))]
         let mut p = ctx.plan(RunKind::Measured(1));
-        #[cfg(feature = "interactive")]
+        #[cfg(all(windows, feature = "interactive"))]
         assert_eq!(p.snapshot_times_s, vec![0.0]);
-        #[cfg(not(feature = "interactive"))]
+        #[cfg(not(all(windows, feature = "interactive")))]
         {
             assert!(p.snapshot_times_s.is_empty(), "headless plan must not schedule snapshot poses");
             p.snapshot_times_s = vec![0.0];
