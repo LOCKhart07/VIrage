@@ -24,10 +24,11 @@ the option.
 As on Windows, such a run starts in a new game: no menus, no prologue, no HUD,
 and no save is loaded or written.
 
-PengVIn does this with two commands of the mod. It calls
-`mod.virage.benchmark-run` before the game starts and
-`mod.virage.benchmark-status` until the benchmark ended. In a running game the
-first is refused.
+PengVIn does this with three commands of the mod. It calls
+`mod.virage.benchmark-run` before the game starts,
+`mod.virage.benchmark-status` until the benchmark ended and then
+`mod.virage.benchmark-results`, whose scores its launcher lists. In a running
+game the first is refused.
 
 ## Files
 

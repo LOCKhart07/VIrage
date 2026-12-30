@@ -6,13 +6,14 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use virage_model::config::{Config, OverlayMode, SHIPPED_INI};
 use virage_model::reasons;
 use virage_model::report::{BuildInfo, SystemInfo};
 
-use super::automatic::REQUEST;
+use super::automatic::{self, REQUEST};
 use super::boot;
 use super::hooks;
 use super::memory::{self, Access};
@@ -256,6 +257,8 @@ impl Fixed {
         }
         let ok = worker::run_passes(&mut ctx, rt, hotkey);
         info!("{}", hooks::cost_text(rt.qpc_freq));
+        let written = ctx.written.into_inner().unwrap_or_else(PoisonError::into_inner);
+        automatic::set_results(&self.paths.root, &written);
         if ok { EXIT_OK } else { EXIT_INVALID_RUN }
     }
 
@@ -311,6 +314,7 @@ impl Fixed {
             notes,
             dxgi: None,
             settings: Reader::new(&self.check),
+            written: Mutex::default(),
         })
     }
 }

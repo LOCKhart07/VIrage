@@ -12,7 +12,7 @@ pub mod memory;
 pub mod session;
 pub(crate) mod ui;
 
-pub use automatic::{Automatic, automatic, request_automatic};
+pub use automatic::{Automatic, automatic, automatic_results, request_automatic};
 pub use boot::TitleCode;
 pub use ui::request_toggle;
 

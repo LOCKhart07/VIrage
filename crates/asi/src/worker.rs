@@ -24,7 +24,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use virage_model::scenario::{EnvKeyframe, EnvSchedule, FlightPass, ScenarioPass, StaticCameraPass};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -509,6 +509,8 @@ pub struct Context {
     pub dxgi: Option<Dxgi>,
     /// The settings reader, or why the build check left it off.
     pub settings: Result<Reader, String>,
+    /// Every series written so far: its folder and its summary.
+    pub written: Mutex<Vec<(PathBuf, Value)>>,
 }
 
 /// What a run measured besides its frames.
@@ -1649,6 +1651,7 @@ fn setup(
         notes,
         dxgi,
         settings,
+        written: Mutex::default(),
     };
     Ok((ctx, rt))
 }
@@ -2113,7 +2116,10 @@ fn write_series_files(
     }
     let mut ok = true;
     match write_series(dir, &docs, c.series_runs.unwrap_or(c.measured_runs), notes) {
-        Ok(sum) => info!("series summary written: {}", series::series_txt(&sum).lines().next().unwrap_or("")),
+        Ok(sum) => {
+            info!("series summary written: {}", series::series_txt(&sum).lines().next().unwrap_or(""));
+            ctx.written.lock().unwrap_or_else(PoisonError::into_inner).push((dir.to_owned(), sum));
+        }
         Err(e) => {
             error!("{e}");
             ok = false;
@@ -2896,6 +2902,7 @@ mod tests {
             notes: Vec::new(),
             dxgi: None,
             settings: Err("settings reader off in this test".into()),
+            written: Mutex::default(),
             config,
         }
     }

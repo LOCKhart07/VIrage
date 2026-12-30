@@ -18,7 +18,7 @@ use pengvin_mod::regions::{MemoryRegion, RegionsApi};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use virage::linux::memory::Access;
 use virage::linux::session::{Port, Session, stop};
-use virage::linux::{Automatic, TitleCode, automatic, hooks, request_automatic, request_toggle};
+use virage::linux::{Automatic, TitleCode, automatic, automatic_results, hooks, request_automatic, request_toggle};
 use virage::mem::Region;
 use virage::title::{COMMIT_RENDERED_FRAME, SCR_THREAD_UPDATE_ALL};
 use virage_model::config::Config;
@@ -183,8 +183,9 @@ impl TitleCode for HostCode {
     }
 }
 
-/// The two commands `pengvin run --benchmark-mod` drives an automatic series
-/// with: the first before the title starts, the second until the series ended.
+/// The commands `pengvin run --benchmark-mod` drives an automatic series with:
+/// the first before the title starts, the second until the series ended, the
+/// third once after that.
 fn register_commands(host: Host) -> Result<(), String> {
     let run = host.register_command(
         "benchmark-run",
@@ -198,7 +199,13 @@ fn register_commands(host: Host) -> Result<(), String> {
         "[]",
         |_| Ok(status_text(automatic())),
     );
-    if run && status { Ok(()) } else { Err("the host refused the benchmark commands".into()) }
+    let results = host.register_command(
+        "benchmark-results",
+        "What the automatic benchmark measured, as JSON. Once it ended.",
+        "[]",
+        |_| Ok(automatic_results()),
+    );
+    if run && status && results { Ok(()) } else { Err("the host refused the benchmark commands".into()) }
 }
 
 /// The reply of `benchmark-status`: `off`, `running` or `ended <code>`.
