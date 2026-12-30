@@ -18,7 +18,7 @@ use pengvin_mod::regions::{MemoryRegion, RegionsApi};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use virage::linux::memory::Access;
 use virage::linux::session::{Port, Session, stop};
-use virage::linux::{hooks, request_toggle};
+use virage::linux::{Automatic, automatic, hooks, request_automatic, request_toggle};
 use virage::mem::Region;
 use virage::title::{COMMIT_RENDERED_FRAME, SCR_THREAD_UPDATE_ALL};
 use virage_model::config::Config;
@@ -92,6 +92,7 @@ impl NativeMod for Virage {
 
     fn register(&self, host: Host) -> Result<(), String> {
         let (route, runs) = register_settings(host)?;
+        register_commands(host)?;
         let session = Session::prepare(Port {
             name: "PengVIn",
             title_base: host.title_base(),
@@ -166,6 +167,39 @@ fn register_settings(host: Host) -> Result<(ConfigId, ConfigId), String> {
     Ok((route, runs))
 }
 
+/// The two commands `pengvin run --benchmark-mod` drives an automatic series
+/// with. PengVIn owns the start, the save and the exit.
+fn register_commands(host: Host) -> Result<(), String> {
+    let run = host.register_command(
+        "benchmark-run",
+        "Fly the benchmark once the world is there. Ends the story's scripts: only for a save nobody plays.",
+        "[]",
+        |_| {
+            if request_automatic() {
+                Ok("asked for".into())
+            } else {
+                Err("this session already had its automatic benchmark".into())
+            }
+        },
+    );
+    let status = host.register_command(
+        "benchmark-status",
+        "How the automatic benchmark stands: off, running, or ended with its exit code.",
+        "[]",
+        |_| Ok(status_text(automatic())),
+    );
+    if run && status { Ok(()) } else { Err("the host refused the benchmark commands".into()) }
+}
+
+/// The reply of `benchmark-status`: `off`, `running` or `ended <code>`.
+fn status_text(automatic: Automatic) -> String {
+    match automatic {
+        Automatic::Off => "off".into(),
+        Automatic::Running => "running".into(),
+        Automatic::Ended(code) => format!("ended {code}"),
+    }
+}
+
 unsafe extern "C" fn on_key(_user: usize, _id: ActionId) {
     let _ = catch_unwind(request_toggle);
 }
@@ -204,6 +238,13 @@ mod tests {
         let mut c = ini.clone();
         configure(ROUTES.len() as u32, 5, &mut c);
         assert_eq!((c.route, c.measured_runs), (ini.route, 5));
+    }
+
+    /// PengVIn reads these words and closes the title with the code.
+    #[test]
+    fn the_status_is_the_text_pengvin_reads() {
+        let told = [Automatic::Off, Automatic::Running, Automatic::Ended(0), Automatic::Ended(21)].map(status_text);
+        assert_eq!(told, ["off", "running", "ended 0", "ended 21"]);
     }
 
     #[test]

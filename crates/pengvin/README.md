@@ -13,6 +13,18 @@ measurement, reports and verifier as `VIrage.asi`.
 The mod's settings hold the route and the number of measured runs. With more
 than one run, the route is flown once unmeasured first.
 
+## Automatic runs
+
+`pengvin run --benchmark-mod virage` starts the game on PengVIn's shared
+benchmark save, flies the route of the mod's settings, closes the game and
+exits with VIrage's code: 0 when every measured run is valid, 21 when one is
+not, 22 when the benchmark could not start ([failures](../../docs/failures.md)).
+It needs a PengVIn version that has the option.
+
+PengVIn does this with two commands of the mod, `mod.virage.benchmark-run` and
+`mod.virage.benchmark-status`. The first ends the story's scripts before the
+flight, so never use it in a game you play.
+
 ## Files
 
 All in the mod's data folder:
@@ -36,8 +48,8 @@ The reports say so where it applies:
 - Frame generation, before mod interface 1.12: older versions do not count the
   pictures sent to the screen, so no run can be sealed as a validated preset.
 - The upscaler in use, GPU load and video memory.
-- `auto_start`, `exit_after_run`, the overlay window, beeps and snapshots are
-  not available.
+- The overlay window, beeps and snapshots are not available. `auto_start` and
+  `exit_after_run` have no effect; see [Automatic runs](#automatic-runs).
 
 ## The title's graphics settings
 
