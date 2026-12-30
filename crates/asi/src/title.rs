@@ -18,6 +18,39 @@ pub struct CodeSite {
     pub bytes: &'static [u8],
 }
 
+/// A change a port makes to one of the [`settings`] sites, named by the
+/// port's own mod. The site counts as known only when it holds exactly this
+/// code, with the title's own bytes everywhere else.
+#[derive(Clone, Copy, Debug)]
+pub struct PortPatch {
+    pub site: CodeSite,
+    /// Where in the site the changed code starts, and what the port writes.
+    pub offset: usize,
+    pub code: &'static [u8],
+    /// Offsets in `code` of 4-byte operands whose value the port chooses at
+    /// run time, such as a width. Their value is not checked.
+    pub operands: &'static [usize],
+}
+
+impl PortPatch {
+    /// `found`, read at `site`, is the title's code with this change in it.
+    pub fn explains(&self, site: &CodeSite, found: &[u8]) -> bool {
+        let changed = self.offset..self.offset + self.code.len();
+        let chosen = |i: usize| self.operands.iter().any(|&o| (o..o + 4).contains(&i));
+        self.site.rva == site.rva
+            && changed.end <= site.bytes.len()
+            && found.len() == site.bytes.len()
+            && found.iter().zip(site.bytes).enumerate().all(|(i, (found, title))| {
+                if changed.contains(&i) {
+                    let i = i - self.offset;
+                    chosen(i) || *found == self.code[i]
+                } else {
+                    found == title
+                }
+            })
+    }
+}
+
 pub const PREFERRED_BASE: usize = 0x1_4000_0000;
 
 // ---- PE identity (headers at 0x140000000, e_lfanew = 0x78) ----

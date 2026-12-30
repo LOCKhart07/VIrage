@@ -34,13 +34,19 @@ again after the flight. The log gives what they cost during each series.
 The reports say so where it applies:
 
 - Frame generation, before mod interface 1.12: older versions do not count the
-  pictures sent to the screen.
-- The title's graphics settings: PengVIn patches the functions that apply
-  them, so the build check of the settings reader keeps it off and no run can
-  be sealed as a validated preset.
+  pictures sent to the screen, so no run can be sealed as a validated preset.
 - The upscaler in use, GPU load and video memory.
 - `auto_start`, `exit_after_run`, the overlay window, beeps and snapshots are
   not available.
+
+## The title's graphics settings
+
+PengVIn changes two of the twelve places in the title's code that the settings
+reader checks, to apply its own console profile and output size.
+[`src/patches.rs`](src/patches.rs) holds exactly what it writes there. The
+reader runs when each place holds the title's code or one of these changes,
+and the run document says which. If a PengVIn version writes anything else,
+the reader stays off and every run records its settings as unavailable.
 
 ## Build
 

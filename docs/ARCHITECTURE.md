@@ -343,10 +343,13 @@ triggered in the reference's logs (known limit, `docs/AUDIT.md`).
 The table and the sections below describe Windows. On Linux memory and
 background load come from `/proc`, frame generation from the port's own total
 of pictures sent to the screen (read at every title frame; the difference
-between the two edges of the measured window counts), and video memory, GPU
-load and the game settings are recorded as unavailable. A run document names
-its system in `measurement.platform` (absent on Windows) and carries that
-system's `definitions`; the verifier compares it with those, on any system.
+between the two edges of the measured window counts), and video memory and GPU
+load are recorded as unavailable. A port that changes settings code itself
+names those changes exactly (`title::PortPatch`): such a site is recorded as
+`changed by the port as known` and keeps the settings reader on. A run
+document names its system in `measurement.platform` (absent on Windows) and
+carries that system's `definitions`; the verifier compares it with those, on
+any system.
 
 **Frame generation without a hook.** `dxgi.dll` logs `Present_Start`
 (event 42) and `PresentMultiplaneOverlay_Start` (event 55) for every

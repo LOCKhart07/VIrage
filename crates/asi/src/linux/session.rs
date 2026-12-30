@@ -28,6 +28,8 @@ pub struct Port {
     pub name: &'static str,
     /// The mapped title image.
     pub title_base: usize,
+    /// What the port itself changes in the title's settings code.
+    pub settings_patches: &'static [title::PortPatch],
     /// The mod's own writable folder: `VIrage.ini` (optional), `routes` and
     /// `tracks` of the player's, and `VIrage/` for the log and the results.
     pub data_dir: PathBuf,
@@ -59,7 +61,7 @@ impl Session {
             Probe::Found(img) => img,
             other => return Err(format!("no title build {} at the port's base: {other:?}", title::BUILD_NAME)),
         };
-        let check = image::verify_build(&Process, img);
+        let check = image::verify_build_in_port(&Process, img, port.settings_patches);
         if !check.verified() {
             return Err(format!("build check failed: {}", check.problems().join("; ")));
         }
@@ -90,6 +92,10 @@ impl Session {
         info!("==================== session {} ====================", worker::now_utc_ms());
         info!("VIrage {} (GPL-3.0-or-later) in {port}", env!("CARGO_PKG_VERSION"));
         info!("title build {} verification: passed", title::BUILD_NAME);
+        match Reader::new(&check) {
+            Ok(_) => info!("settings reader on: every settings site is the title's code or a known change of {port}"),
+            Err(e) => warn!("{e}: every run records its settings as unavailable"),
+        }
         if !check.startup_ready() {
             warn!("start-up scripts: not noted ({})", check.startup_problems().join("; "));
         }
@@ -322,6 +328,7 @@ mod tests {
         let port = Port {
             name: "test",
             title_base: 0x1_0000,
+            settings_patches: &[],
             data_dir: PathBuf::new(),
             module: PathBuf::new(),
             memory: Box::new(crate::testmem::OwnProcess),

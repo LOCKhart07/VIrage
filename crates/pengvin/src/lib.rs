@@ -3,6 +3,8 @@
 //! gives it what PengVIn's mod interface offers: the title's base, guarded
 //! memory, two gated entry hooks, a key, settings, toasts and a data folder.
 
+mod patches;
+
 use std::panic::catch_unwind;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -93,6 +95,7 @@ impl NativeMod for Virage {
         let session = Session::prepare(Port {
             name: "PengVIn",
             title_base: host.title_base(),
+            settings_patches: &patches::SETTINGS,
             data_dir: host.data_dir().into(),
             module: Path::new(host.mod_dir()).join(LIBRARY),
             memory: Box::new(TitleMemory { memory: host.memory(), regions: host.raw().regions }),
