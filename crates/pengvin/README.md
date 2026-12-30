@@ -15,15 +15,19 @@ than one run, the route is flown once unmeasured first.
 
 ## Automatic runs
 
-`pengvin run --benchmark-mod virage` starts the game on PengVIn's shared
-benchmark save, flies the route of the mod's settings, closes the game and
-exits with VIrage's code: 0 when every measured run is valid, 21 when one is
-not, 22 when the benchmark could not start ([failures](../../docs/failures.md)).
-It needs a PengVIn version that has the option.
+`pengvin run --benchmark-mod virage` starts the game, flies the route of the
+mod's settings, closes the game and exits with VIrage's code: 0 when every
+measured run is valid, 21 when one is not, 22 when the benchmark could not
+start ([failures](../../docs/failures.md)). It needs a PengVIn version that has
+the option.
 
-PengVIn does this with two commands of the mod, `mod.virage.benchmark-run` and
-`mod.virage.benchmark-status`. The first ends the story's scripts before the
-flight, so never use it in a game you play.
+As on Windows, such a run starts in a new game: no menus, no prologue, no HUD,
+and no save is loaded or written.
+
+PengVIn does this with two commands of the mod. It calls
+`mod.virage.benchmark-run` before the game starts and
+`mod.virage.benchmark-status` until the benchmark ended. In a running game the
+first is refused.
 
 ## Files
 

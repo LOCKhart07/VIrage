@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The automatic series: a port that started the title only for a benchmark
-//! asks for it and reads how it ended. The port owns the start and the exit;
-//! it asks only when the title runs on a save nobody plays, because the
-//! title's story scripts are ended first (see [`crate::startup`]).
+//! asks for it before the title starts and reads how it ended. The port owns
+//! the start and the exit. As on Windows the title opens a new game (see
+//! [`super::boot`]) and its start-up scripts are ended (see
+//! [`crate::startup`]).
 
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::boot::{TitleCode, direct_boot};
+use crate::image::Process;
 
 /// Where the automatic series of this session stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,11 +59,18 @@ impl Request {
 
 pub(super) static REQUEST: Request = Request::new();
 
-/// Asks for the automatic series. `false`: this session already had one.
-///
-/// It ends the title's story scripts, so never in a game somebody plays.
-pub fn request_automatic() -> bool {
-    REQUEST.ask()
+/// Asks for the automatic series, once per session and only after
+/// [`Session::prepare`](super::session::Session::prepare) and before the
+/// title at `base` starts: the title is changed to open a new game in the
+/// world, without a save. After an error the title is unchanged and the port
+/// must not start it for a benchmark.
+pub fn request_automatic(base: usize, code: &dyn TitleCode) -> Result<(), String> {
+    let again = "this session already had its automatic benchmark";
+    if REQUEST.state() != Automatic::Off {
+        return Err(again.into());
+    }
+    direct_boot(&Process, base, code)?;
+    if REQUEST.ask() { Ok(()) } else { Err(again.into()) }
 }
 
 /// How the automatic series stands now.

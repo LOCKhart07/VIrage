@@ -6,12 +6,14 @@
 //! title only for a benchmark asks with [`request_automatic`] instead.
 
 mod automatic;
+mod boot;
 pub mod hooks;
 pub mod memory;
 pub mod session;
 pub(crate) mod ui;
 
 pub use automatic::{Automatic, automatic, request_automatic};
+pub use boot::TitleCode;
 pub use ui::request_toggle;
 
 /// Lowers the calling thread below the title's threads: a sampler must never

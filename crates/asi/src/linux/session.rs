@@ -13,6 +13,7 @@ use virage_model::reasons;
 use virage_model::report::{BuildInfo, SystemInfo};
 
 use super::automatic::REQUEST;
+use super::boot;
 use super::hooks;
 use super::memory::{self, Access};
 use super::ui::{self, Hotkey, Toast};
@@ -169,7 +170,7 @@ fn session_config(
     c.apply_portwatch();
     if c.auto_start || c.exit_after_run {
         // Both belong to an unattended run, which must never use the player's
-        // save. Only the port knows which save it started, so only the port
+        // save. That is decided before the title starts, so only the port
         // asks for one (`request_automatic`).
         warnings.push("auto_start and exit_after_run are not available on this port: ignored".to_owned());
         (c.auto_start, c.exit_after_run) = (false, false);
@@ -242,6 +243,7 @@ impl Fixed {
         };
         // The runs say so, and the title's start-up scripts are ended.
         (ctx.config.auto_start, ctx.config.exit_after_run) = (true, true);
+        ctx.notes.push(boot::note());
         info!("automatic series: route {} ({} run(s))", ctx.config.route.display(), ctx.config.run_plan().len());
         // The script hook has to run for the start-up scripts.
         hooks::open();

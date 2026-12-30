@@ -18,7 +18,7 @@ use pengvin_mod::regions::{MemoryRegion, RegionsApi};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use virage::linux::memory::Access;
 use virage::linux::session::{Port, Session, stop};
-use virage::linux::{Automatic, automatic, hooks, request_automatic, request_toggle};
+use virage::linux::{Automatic, TitleCode, automatic, hooks, request_automatic, request_toggle};
 use virage::mem::Region;
 use virage::title::{COMMIT_RENDERED_FRAME, SCR_THREAD_UPDATE_ALL};
 use virage_model::config::Config;
@@ -167,20 +167,30 @@ fn register_settings(host: Host) -> Result<(ConfigId, ConfigId), String> {
     Ok((route, runs))
 }
 
+/// The host's writes to the title's code.
+struct HostCode(Host);
+
+impl TitleCode for HostCode {
+    fn patch(&self, addr: usize, expected: &[u8], new: &[u8]) -> bool {
+        // SAFETY: the engine writes its verified patches, and only before the
+        // title's first instruction.
+        unsafe { self.0.memory_ext().patch_live(addr, Some(expected), new) }
+    }
+
+    fn place_near(&self, code: &[u8]) -> Option<usize> {
+        // SAFETY: the engine passes its own complete function.
+        unsafe { self.0.hooks().alloc_near_stub(code) }
+    }
+}
+
 /// The two commands `pengvin run --benchmark-mod` drives an automatic series
-/// with. PengVIn owns the start, the save and the exit.
+/// with: the first before the title starts, the second until the series ended.
 fn register_commands(host: Host) -> Result<(), String> {
     let run = host.register_command(
         "benchmark-run",
-        "Fly the benchmark once the world is there. Ends the story's scripts: only for a save nobody plays.",
+        "Start in a new game without saves and fly the benchmark. Only before the title starts.",
         "[]",
-        |_| {
-            if request_automatic() {
-                Ok("asked for".into())
-            } else {
-                Err("this session already had its automatic benchmark".into())
-            }
-        },
+        move |_| request_automatic(host.title_base(), &HostCode(host)).map(|()| "asked for".into()),
     );
     let status = host.register_command(
         "benchmark-status",
