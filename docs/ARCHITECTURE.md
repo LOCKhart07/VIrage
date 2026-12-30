@@ -317,7 +317,10 @@ that session ends after the series, so no story loses its introduction.
 The worker waits for the live world and the end of the skip, then for the
 settle time, and puts the outcome into the notes of every run of the
 series. Without that mode nothing is ended: every run that starts while
-either script runs gets a note. It says the run is not comparable with
+either script runs gets a note. A native Linux port has no
+`exit_after_run`: a port that started the title on a save nobody plays asks
+for the same wait and skip (`linux::request_automatic`), reads the exit code
+(`linux::automatic`) and closes the title itself. The note says the run is not comparable with
 runs without the introduction and, in a player flight, that the
 introduction can take the player over.
 

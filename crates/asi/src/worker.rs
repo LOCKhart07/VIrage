@@ -1653,80 +1653,146 @@ fn setup(
     Ok((ctx, rt))
 }
 
-#[cfg(windows)]
-fn main_loop(ctx: &mut Context, rt: &'static Runtime, hotkey: &mut ui::Hotkey) {
-    let c = ctx.config.clone();
-    ui::set_session_view(ctx, &c);
-    if c.auto_start {
-        // Only a session that ends with its series loses the title's story
-        // introduction (see `crate::startup`).
-        let skip = c.exit_after_run && rt.title.startup_available();
-        if skip {
-            rt.request_startup_skip();
-        } else if !c.exit_after_run {
-            info!("harness mode without exit: the title's start-up scripts are left running");
+/// How the wait before an unattended series ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waited {
+    /// The world has been live for the settle time.
+    Ready,
+    /// The module is being unloaded.
+    Stopped,
+    /// A hook was disabled after an internal error.
+    Faulted,
+}
+
+/// What one look at the title finds while an unattended series waits.
+#[derive(Clone, Copy, Debug, Default)]
+struct Look {
+    stopped: bool,
+    faulted: bool,
+    /// The world is live.
+    live: bool,
+    /// The title's start-up scripts have ended, or none is to be ended.
+    started: bool,
+}
+
+/// Decides when an unattended series starts. It has no limit of its own: the
+/// outer harness's timeout ends a session whose world never comes up.
+#[derive(Debug, Default)]
+struct StartWait {
+    settle_s: f64,
+    live_since: Option<Duration>,
+    minutes_noted: u64,
+}
+
+impl StartWait {
+    /// One look, `now` after the wait began; `None`: keep waiting.
+    fn look(&mut self, now: Duration, l: Look) -> Option<Waited> {
+        if l.stopped {
+            return Some(Waited::Stopped);
         }
-        info!(
-            "harness mode: waiting for a live world{}, then {} s settle time",
-            if skip { " and the end of the title's start-up scripts" } else { "" },
-            c.auto_start_delay_s
-        );
-        ui::set_waiting(skip);
-        // No limit of its own: the outer harness's timeout ends a session
-        // whose world never comes up; the log says how long it waited.
-        let mut live_since: Option<Instant> = None;
-        let waiting = Instant::now();
-        let mut next_note = 60u64;
-        loop {
-            if STOP.load(Ordering::Relaxed) {
-                return;
-            }
-            if rt.script_faulted() || rt.frame_faulted() {
-                error!("harness mode: a hook faulted before the series could start; aborting wait");
-                log::flush();
-                if c.exit_after_run {
-                    exit_process(EXIT_INVALID_RUN);
-                }
-                return;
-            }
-            let flags = rt.title.live();
-            let live = flags.world_live();
-            let started = !skip || rt.startup_done();
-            if waiting.elapsed().as_secs() >= next_note {
-                if live {
-                    info!("harness mode: still waiting for the title's start-up scripts to end ({next_note} s)");
-                } else {
-                    info!(
-                        "harness mode: still waiting for a live world ({next_note} s): sys_pause {:#x}, user {}, menu {}, front end {}, player {}",
-                        flags.sys_pause,
-                        flags.user_pause,
-                        flags.menu_pause,
-                        flags.frontend,
-                        if crate::mem::ptr_ok(flags.player) { "present" } else { "absent" }
-                    );
-                }
-                next_note += 60;
-            }
-            log::flush();
-            if live && started {
-                let since = *live_since.get_or_insert_with(Instant::now);
-                if since.elapsed().as_secs_f64() >= c.auto_start_delay_s {
-                    break;
-                }
+        if l.faulted {
+            return Some(Waited::Faulted);
+        }
+        if !(l.live && l.started) {
+            self.live_since = None;
+            return None;
+        }
+        let since = *self.live_since.get_or_insert(now);
+        ((now - since).as_secs_f64() >= self.settle_s).then_some(Waited::Ready)
+    }
+
+    /// The seconds waited, once for every full minute.
+    fn note_due(&mut self, now: Duration) -> Option<u64> {
+        let minutes = now.as_secs() / 60;
+        (minutes > self.minutes_noted).then(|| {
+            self.minutes_noted = minutes;
+            minutes * 60
+        })
+    }
+}
+
+/// Before an unattended series: has the title's start-up scripts ended (only
+/// in a session that ends with its series), waits for the live world and the
+/// settle time, and notes in every run how the session started.
+pub(crate) fn start_unattended(ctx: &mut Context, rt: &'static Runtime) -> Waited {
+    // Only a session that ends with its series loses the title's story
+    // introduction (see `crate::startup`).
+    let exits = ctx.config.exit_after_run;
+    let settle_s = ctx.config.auto_start_delay_s;
+    let skip = exits && rt.title.startup_available();
+    if skip {
+        rt.request_startup_skip();
+    } else if !exits {
+        info!("harness mode without exit: the title's start-up scripts are left running");
+    }
+    info!(
+        "harness mode: waiting for a live world{}, then {settle_s} s settle time",
+        if skip { " and the end of the title's start-up scripts" } else { "" }
+    );
+    ui::set_waiting(skip);
+    let mut wait = StartWait { settle_s, ..StartWait::default() };
+    let began = Instant::now();
+    let waited = loop {
+        let flags = rt.title.live();
+        let look = Look {
+            stopped: STOP.load(Ordering::Relaxed),
+            faulted: runtime_fault(rt).is_some(),
+            live: flags.world_live(),
+            started: !skip || rt.startup_done(),
+        };
+        let now = began.elapsed();
+        if let Some(waited) = wait.look(now, look) {
+            break waited;
+        }
+        if let Some(s) = wait.note_due(now) {
+            if look.live {
+                info!("harness mode: still waiting for the title's start-up scripts to end ({s} s)");
             } else {
-                live_since = None;
+                info!(
+                    "harness mode: still waiting for a live world ({s} s): sys_pause {:#x}, user {}, menu {}, front end {}, player {}",
+                    flags.sys_pause,
+                    flags.user_pause,
+                    flags.menu_pause,
+                    flags.frontend,
+                    if crate::mem::ptr_ok(flags.player) { "present" } else { "absent" }
+                );
             }
-            sleep(Duration::from_millis(100));
         }
-        if skip {
+        log::flush();
+        sleep(Duration::from_millis(100));
+    };
+    match waited {
+        Waited::Ready if skip => {
             let outcome = rt
                 .script
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .startup_outcome();
-            if let Some(o) = outcome {
-                // Every run document of the series says how it started.
-                ctx.notes.push(o.note());
+            // Every run document of the series says how it started.
+            ctx.notes.extend(outcome.map(|o| o.note()));
+        }
+        Waited::Faulted => {
+            error!("harness mode: a hook faulted before the series could start; aborting wait");
+            log::flush();
+        }
+        _ => {}
+    }
+    waited
+}
+
+#[cfg(windows)]
+fn main_loop(ctx: &mut Context, rt: &'static Runtime, hotkey: &mut ui::Hotkey) {
+    let c = ctx.config.clone();
+    ui::set_session_view(ctx, &c);
+    if c.auto_start {
+        match start_unattended(ctx, rt) {
+            Waited::Ready => {}
+            Waited::Stopped => return,
+            Waited::Faulted => {
+                if c.exit_after_run {
+                    exit_process(EXIT_INVALID_RUN);
+                }
+                return;
             }
         }
         let ok = run_passes(ctx, rt, hotkey);
@@ -2672,6 +2738,39 @@ mod tests {
     use virage_model::config::OverlayMode;
     use virage_model::report::GpuInfo;
     use virage_model::verify;
+
+    #[test]
+    fn an_unattended_series_waits_for_the_world_the_scripts_and_the_settle_time() {
+        let at = Duration::from_secs;
+        let live = Look { live: true, started: true, ..Look::default() };
+        let mut w = StartWait { settle_s: 5.0, ..StartWait::default() };
+        assert_eq!(w.look(at(0), Look { started: true, ..Look::default() }), None, "no world yet");
+        assert_eq!(w.look(at(10), Look { live: true, ..Look::default() }), None, "start-up scripts still run");
+        // The settle time counts from the first look with both.
+        assert_eq!(w.look(at(20), live), None);
+        assert_eq!(w.look(at(24), live), None);
+        // A pause or a load starts it over.
+        assert_eq!(w.look(at(25), Look { live: false, ..live }), None);
+        assert_eq!(w.look(at(26), live), None);
+        assert_eq!(w.look(at(30), live), None);
+        assert_eq!(w.look(at(31), live), Some(Waited::Ready));
+    }
+
+    #[test]
+    fn a_fault_or_an_unload_ends_the_unattended_wait() {
+        let live = Look { live: true, started: true, ..Look::default() };
+        let mut w = StartWait::default();
+        assert_eq!(w.look(Duration::ZERO, Look { faulted: true, ..live }), Some(Waited::Faulted));
+        assert_eq!(w.look(Duration::ZERO, Look { stopped: true, faulted: true, ..live }), Some(Waited::Stopped));
+        assert_eq!(w.look(Duration::ZERO, live), Some(Waited::Ready), "no settle time asked for");
+    }
+
+    #[test]
+    fn a_long_unattended_wait_is_noted_once_a_minute() {
+        let mut w = StartWait::default();
+        let noted: Vec<u64> = (0..=185).filter_map(|s| w.note_due(Duration::from_secs(s))).collect();
+        assert_eq!(noted, [60, 120, 180]);
+    }
 
     #[test]
     fn a_run_document_keeps_its_collector_totals_and_peaks() {

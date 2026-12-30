@@ -61,6 +61,8 @@ pub(crate) fn beep_fail(_on: bool) {}
 pub(crate) fn beep_result(_on: bool, _ok: bool) {}
 
 pub(crate) fn set_session_view(_ctx: &Context, _c: &Config) {}
+/// The port that asked for the automatic series shows its own progress.
+pub(crate) fn set_waiting(_startup: bool) {}
 /// Warnings are in the log and in the run's report.
 pub(crate) fn warn_panel(_msg: impl Into<String>) {}
 pub(crate) fn clear_series_notices() {}

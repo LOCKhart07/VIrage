@@ -2,13 +2,16 @@
 //! The Linux side: what `DllMain`, the hooks, the hotkey and the overlay are
 //! on Windows is done by the port's own mod loader here. A loader mod starts
 //! a [`session::Session`], routes its two title hooks to [`hooks`] and
-//! forwards the player's key with [`request_toggle`].
+//! forwards the player's key with [`request_toggle`]. A port that started the
+//! title only for a benchmark asks with [`request_automatic`] instead.
 
+mod automatic;
 pub mod hooks;
 pub mod memory;
 pub mod session;
 pub(crate) mod ui;
 
+pub use automatic::{Automatic, automatic, request_automatic};
 pub use ui::request_toggle;
 
 /// Lowers the calling thread below the title's threads: a sampler must never

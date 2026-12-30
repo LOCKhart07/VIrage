@@ -12,6 +12,7 @@ use virage_model::config::{Config, OverlayMode, SHIPPED_INI};
 use virage_model::reasons;
 use virage_model::report::{BuildInfo, SystemInfo};
 
+use super::automatic::REQUEST;
 use super::hooks;
 use super::memory::{self, Access};
 use super::ui::{self, Hotkey, Toast};
@@ -19,7 +20,9 @@ use crate::image::{self, BuildCheck, Probe, Process};
 use crate::presents::{self, PicturesSent};
 use crate::runtime::{self, Runtime};
 use crate::settings::Reader;
-use crate::worker::{self, Context, Paths, STOP, file_name_of, file_sha256};
+use crate::worker::{
+    self, Context, EXIT_INVALID_RUN, EXIT_OK, EXIT_SETUP_FAILED, Paths, STOP, Waited, file_name_of, file_sha256,
+};
 use crate::{error, info, log, sysinfo, title, warn};
 
 /// What the port's mod tells about its surroundings.
@@ -115,8 +118,15 @@ impl Session {
         let mut broken = false;
         while !STOP.load(Ordering::Relaxed) {
             log::flush();
-            if hotkey.pressed() && !broken {
-                let series = AssertUnwindSafe(|| fixed.requested(rt, &mut hotkey, &configure));
+            let automatic = REQUEST.take();
+            if (automatic || hotkey.pressed()) && !broken {
+                let series = AssertUnwindSafe(|| {
+                    if automatic {
+                        REQUEST.end(fixed.automatic(rt, &mut hotkey, &configure));
+                    } else {
+                        fixed.requested(rt, &mut hotkey, &configure);
+                    }
+                });
                 if catch_unwind(series).is_err() {
                     // The hooks stay open until the player is back.
                     broken = true;
@@ -124,6 +134,9 @@ impl Session {
                     error!("internal error in the worker thread (see the PANIC line): no further series");
                     ui::toast("VIrage stopped after an internal error. Restart the game", 6_000);
                 }
+            }
+            if automatic && broken {
+                REQUEST.end(EXIT_INVALID_RUN);
             }
             if hooks::close_when_settled(rt) {
                 info!("hooks closed until the next series");
@@ -155,8 +168,9 @@ fn session_config(
     // A PortWatch preset fixes the route and the runs, over the port's too.
     c.apply_portwatch();
     if c.auto_start || c.exit_after_run {
-        // Both belong to an unattended run, which needs a start without the
-        // player's save. This port has none, so a series starts by hand only.
+        // Both belong to an unattended run, which must never use the player's
+        // save. Only the port knows which save it started, so only the port
+        // asks for one (`request_automatic`).
         warnings.push("auto_start and exit_after_run are not available on this port: ignored".to_owned());
         (c.auto_start, c.exit_after_run) = (false, false);
     }
@@ -211,21 +225,48 @@ impl Fixed {
             error!("start refused: the title's frame stamps do not follow this clock, so frame times would be wrong");
             return ui::toast("VIrage cannot measure here. See VIrage.log", 6_000);
         }
-        match self.context(configure) {
-            Ok(mut ctx) => {
-                info!("route {} ({} run(s))", ctx.config.route.display(), ctx.config.run_plan().len());
-                ui::toast("VIrage: starting. Press the key again to cancel", 2_000);
-                hooks::open();
-                worker::run_passes(&mut ctx, rt, hotkey);
-                info!("{}", hooks::cost_text(rt.qpc_freq));
-            }
-            Err(e) => {
+        if let Some(mut ctx) = self.context_or_told(configure) {
+            info!("route {} ({} run(s))", ctx.config.route.display(), ctx.config.run_plan().len());
+            ui::toast("VIrage: starting. Press the key again to cancel", 2_000);
+            hooks::open();
+            worker::run_passes(&mut ctx, rt, hotkey);
+            info!("{}", hooks::cost_text(rt.qpc_freq));
+        }
+    }
+
+    /// The series of a session the port started for it and ends after it:
+    /// VIrage's exit code.
+    fn automatic(&self, rt: &'static Runtime, hotkey: &mut Hotkey, configure: impl Fn(&mut Config)) -> u32 {
+        let Some(mut ctx) = self.context_or_told(configure) else {
+            return EXIT_SETUP_FAILED;
+        };
+        // The runs say so, and the title's start-up scripts are ended.
+        (ctx.config.auto_start, ctx.config.exit_after_run) = (true, true);
+        info!("automatic series: route {} ({} run(s))", ctx.config.route.display(), ctx.config.run_plan().len());
+        // The script hook has to run for the start-up scripts.
+        hooks::open();
+        if worker::start_unattended(&mut ctx, rt) != Waited::Ready {
+            return EXIT_INVALID_RUN;
+        }
+        if !clock_agrees(rt) {
+            error!("start refused: the title's frame stamps do not follow this clock, so frame times would be wrong");
+            return EXIT_SETUP_FAILED;
+        }
+        let ok = worker::run_passes(&mut ctx, rt, hotkey);
+        info!("{}", hooks::cost_text(rt.qpc_freq));
+        if ok { EXIT_OK } else { EXIT_INVALID_RUN }
+    }
+
+    /// [`Self::context`], or `None` once the log and the player know why not.
+    fn context_or_told(&self, configure: impl Fn(&mut Config)) -> Option<Context> {
+        self.context(configure)
+            .map_err(|e| {
                 // A track's errors quote its full path.
                 let e = e.replace(&*self.paths.root.to_string_lossy(), "<path>");
                 error!("series not started: {e}");
                 ui::toast(&format!("VIrage: {e}"), 8_000);
-            }
-        }
+            })
+            .ok()
     }
 
     /// Settings and route as they are now, so a change needs no restart.
