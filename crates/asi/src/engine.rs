@@ -390,6 +390,7 @@ pub struct Engine {
     snapshot_idx: usize,
     snapshot_cut_left: u8,
     snapshot_wait_ms: f64,
+    snapshot_clear_ms: f64,
     snapshot_stream_clear: bool,
     release_left: u8,
     restore_pending: Option<u64>,
@@ -527,6 +528,7 @@ impl Engine {
         } else {
             self.snapshot_cut_left = CUT_FRAMES;
             self.snapshot_wait_ms = 0.0;
+            self.snapshot_clear_ms = 0.0;
             self.snapshot_stream_clear = false;
         }
     }
@@ -772,6 +774,7 @@ impl Engine {
                 self.snapshot_idx = 0;
                 self.snapshot_cut_left = CUT_FRAMES;
                 self.snapshot_wait_ms = 0.0;
+                self.snapshot_clear_ms = 0.0;
                 self.snapshot_stream_clear = false;
             } else {
                 self.phase = Some(Phase::Restoring);
@@ -812,11 +815,11 @@ impl Engine {
 
     /// Holds one post-measurement fixed pose while the worker captures a
     /// non-invasive PNG snapshot. Never appends to `self.frames` or alters the
-    /// sealed QPC measurement window. Times out after 3 s per pose so a stalled
+    /// sealed QPC measurement window. Times out after 6 s per pose so a stalled
     /// capture can never block restore.
     fn snapshot_frame(&mut self, f: &FrameInput, dt_ms: f64) -> Option<CameraWrite> {
-        const SNAPSHOT_POSE_TIMEOUT_MS: f64 = 3_000.0;
-        const SNAPSHOT_STREAM_SETTLE_MAX_MS: f64 = 1_500.0;
+        const SNAPSHOT_POSE_TIMEOUT_MS: f64 = 6_000.0;
+        const SETTLE_MS: f64 = 500.0;
         let (pose, roll_rad, fov, dof) = {
             let p = self.plan.as_ref()?;
             let Some(&t_s) = p.snapshot_times_s.get(self.snapshot_idx) else {
@@ -832,14 +835,15 @@ impl Engine {
             self.snapshot_cut_left -= 1;
         } else {
             self.snapshot_wait_ms += dt_ms;
-            if !self.snapshot_stream_clear
-                && ((f.sys_pause & STREAMING_BIT) == 0 || self.snapshot_wait_ms >= SNAPSHOT_STREAM_SETTLE_MAX_MS)
-            {
-                self.snapshot_stream_clear = true;
-                // Give the worker the full capture budget once streaming has settled.
-                self.snapshot_wait_ms = 0.0;
+            // Require a continuous half-second after the camera cut and any
+            // streaming pause. A stalled stream skips the picture entirely.
+            if f.sys_pause & STREAMING_BIT != 0 {
+                self.snapshot_clear_ms = 0.0;
+            } else {
+                self.snapshot_clear_ms += dt_ms.min(100.0);
             }
-            if self.snapshot_stream_clear && self.snapshot_wait_ms > SNAPSHOT_POSE_TIMEOUT_MS {
+            self.snapshot_stream_clear = self.snapshot_clear_ms >= SETTLE_MS;
+            if self.snapshot_wait_ms > SNAPSHOT_POSE_TIMEOUT_MS {
                 self.step_snapshot();
             }
         }
@@ -1658,6 +1662,7 @@ seconds,x,y,z,pitch_deg,yaw_deg
 
         let mut measured_at_snap_entry: Option<(usize, Option<u64>)> = None;
         let mut captured_poses = Vec::new();
+        let mut held = 0;
         for _ in 0..10_000 {
             sim.frame(16.0, 0, false, 1);
             let st = sim.engine.status();
@@ -1665,7 +1670,10 @@ seconds,x,y,z,pitch_deg,yaw_deg
                 if measured_at_snap_entry.is_none() {
                     measured_at_snap_entry = Some((st.measured_frames, sim.engine.measure_end_qpc));
                 }
+                held += 1;
                 if st.snapshot_ready {
+                    assert!(held >= 32, "pose must settle after each cut");
+                    held = 0;
                     let idx = st.snapshot_index.unwrap();
                     captured_poses.push((idx, st.snapshot_t_s));
                     // A stale completion for an older pose index must never skip the next pose.

@@ -1,156 +1,60 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Non-invasive post-run verification snapshots (ROADMAP F6.5).
-//!
-//! Never hooks DXGI `Present` or D3D12 queues, and never runs during the
-//! measured window. Under `interactive` builds, captures the client area of
-//! this process's own foreground window via Win32 `PrintWindow` with
-//! `PW_RENDERFULLCONTENT` (refusing `BitBlt` and any background/minimized
-//! window so desktop contents behind the title can never leak), downsamples to
-//! at most [`MAX_WIDTH`] pixels wide, encodes a standard RGB PNG in pure Rust
-//! (zero external C codecs), writes it atomically next to `run_NN.json`, and
-//! returns its SHA-256 [`SnapshotEntry`].
-//!
-//! Under `--no-default-features` (headless), all Win32 GDI/User32 code is
-//! compiled out so headless builds keep zero `user32.dll` / `gdi32.dll`
-//! imports.
+//! Post-measurement proof pictures. Only capture our own foreground client
+//! area, never a desktop surface. Both builds use the port's already loaded
+//! Windows modules. Headless keeps its UI-free import table.
 
 use std::path::Path;
 
 use virage_model::report::{SnapshotEntry, sha256_hex};
 
-/// Maximum snapshot width in pixels (keeps verification PNGs compact).
-pub const MAX_WIDTH: u32 = 640;
+/// A single attachment on a free Fluxer account (decimal MB).
+pub const UPLOAD_LIMIT: usize = 25_000_000;
 
-/// Encodes a 24-bit RGB image (`rgb.len() == width * height * 3`) into a
-/// standards-compliant PNG file (uncompressed zlib/DEFLATE stored blocks,
-/// pure Rust, zero external dependencies).
+pub fn mark_first(items: &mut [SnapshotEntry]) {
+    if let Some(item) = items
+        .iter_mut()
+        .filter(|item| item.bytes.is_some_and(|n| n <= UPLOAD_LIMIT as u64))
+        .min_by_key(|item| item.bytes)
+    {
+        item.send_first = true;
+    }
+}
+
 pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err("snapshot dimensions out of PNG range".into());
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > 4096 * 2160
+        || rgb.len() != width as usize * height as usize * 3
+    {
+        return Err("unsupported snapshot dimensions or RGB length".into());
     }
-    let row_bytes = (width as usize)
-        .checked_mul(3)
-        .ok_or_else(|| "snapshot row size overflow".to_owned())?;
-    let expected = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| "snapshot buffer size overflow".to_owned())?;
-    if rgb.len() != expected {
-        return Err(format!(
-            "snapshot RGB length {} != expected {expected}",
-            rgb.len()
-        ));
-    }
-
-    // Build filtered scanlines (filter type 0 = None per row).
-    let raw_len = (row_bytes + 1)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "PNG raw stream overflow".to_owned())?;
-    let mut raw = Vec::with_capacity(raw_len);
-    for y in 0..height as usize {
-        raw.push(0u8);
-        raw.extend_from_slice(&rgb[y * row_bytes..(y + 1) * row_bytes]);
-    }
-
-    // Wrap raw scanlines in a valid zlib stream using uncompressed DEFLATE
-    // stored blocks (max 65,535 bytes per block) + Adler-32 trailer.
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
-    zlib.push(0x78); // CMF: DEFLATE, 32 KiB window
-    zlib.push(0x01); // FLG: no dict, fastest, (0x78*256 + 0x01) % 31 == 0
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let take = (raw.len() - offset).min(65_535);
-        let is_final = offset + take == raw.len();
-        zlib.push(u8::from(is_final)); // BFINAL | BTYPE=00 (stored)
-        let len = take as u16;
-        let nlen = !len;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&nlen.to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + take]);
-        offset += take;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-    if zlib.len() > i32::MAX as usize {
-        return Err("PNG IDAT chunk exceeds 2 GiB specification limit".into());
-    }
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // 8-bit depth
-    ihdr[9] = 2; // truecolor RGB
-    ihdr[10] = 0; // deflate
-    ihdr[11] = 0; // adaptive filtering
-    ihdr[12] = 0; // no interlace
-    push_chunk(&mut png, *b"IHDR", &ihdr);
-    push_chunk(&mut png, *b"IDAT", &zlib);
-    push_chunk(&mut png, *b"IEND", &[]);
-    Ok(png)
-}
-
-fn push_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(&kind);
-    out.extend_from_slice(data);
-    let crc = crc32(&kind, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in kind.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
-}
-
-/// Converts a top-down 32-bit BGRA buffer into a 24-bit RGB image scaled to at
-/// most `max_width` pixels wide (preserving aspect ratio).
-pub fn bgra_to_scaled_rgb(bgra: &[u8], src_w: u32, src_h: u32, max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    if src_w == 0 || src_h == 0 || max_width == 0 {
-        return Err("invalid image dimensions".into());
-    }
-    let expected = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "BGRA buffer size overflow".to_owned())?;
-    if bgra.len() < expected {
-        return Err("BGRA buffer truncated".into());
-    }
-    let (dst_w, dst_h) = if src_w > max_width {
-        let h = ((u64::from(src_h) * u64::from(max_width)) / u64::from(src_w)).max(1) as u32;
-        (max_width, h)
-    } else {
-        (src_w, src_h)
+    let encode = |compression| -> Result<Vec<u8>, png::EncodingError> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(compression);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgb)?;
+        writer.finish()?;
+        Ok(bytes)
     };
-    let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
-    for dy in 0..dst_h {
-        let sy = (u64::from(dy) * u64::from(src_h) / u64::from(dst_h)) as usize;
-        for dx in 0..dst_w {
-            let sx = (u64::from(dx) * u64::from(src_w) / u64::from(dst_w)) as usize;
-            let i = (sy * src_w as usize + sx) * 4;
-            rgb.push(bgra[i + 2]); // R
-            rgb.push(bgra[i + 1]); // G
-            rgb.push(bgra[i]);     // B
-        }
+    let bytes = encode(png::Compression::Balanced).map_err(|e| e.to_string())?;
+    // Incompressible pixels can expand with a streaming encoder. A stored
+    // lossless 3840x2160 RGB frame including row and block overhead fits.
+    if bytes.len() > UPLOAD_LIMIT && rgb.len() < UPLOAD_LIMIT {
+        return encode(png::Compression::NoCompression).map_err(|e| e.to_string());
     }
-    Ok((dst_w, dst_h, rgb))
+    Ok(bytes)
+}
+
+#[cfg(any(windows, test))]
+fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
+    for px in bgra.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    rgb
 }
 
 /// Encodes `rgb` as PNG, writes `<dir>/<stem>_snap_<nn>.png` atomically, and
@@ -176,94 +80,151 @@ pub fn write_rgb_snapshot(
         sha256,
         width,
         height,
+        bytes: Some(png.len() as u64),
+        ..SnapshotEntry::default()
     })
 }
 
-/// Captures this process's own foreground client window non-invasively (no
-/// DXGI/D3D12 hook) and writes `<dir>/<stem>_snap_<nn>.png`.
-#[cfg(all(windows, feature = "interactive"))]
+/// Capture at the actual client size. Never stretch a smaller window into
+/// a claimed 4K proof. Window capture failures do not change the FPS score.
+#[cfg(windows)]
 pub fn capture_and_write(
     dir: &Path,
     stem: &str,
     pose_index: u32,
     t_s: f64,
+    applied: Option<&virage_model::settings::Snapshot>,
 ) -> Result<SnapshotEntry, String> {
-    let (w, h, bgra) = win::capture_own_window_bgra()?;
-    let (sw, sh, rgb) = bgra_to_scaled_rgb(&bgra, w, h, MAX_WIDTH)?;
-    write_rgb_snapshot(dir, stem, pose_index, t_s, sw, sh, &rgb)
+    write_client_capture(
+        dir,
+        stem,
+        pose_index,
+        t_s,
+        applied,
+        win::capture_own_window_bgra()?,
+    )
 }
 
-#[cfg(not(all(windows, feature = "interactive")))]
+/// There is no window of the title's own to capture here, so no run plans a pose.
+#[cfg(not(windows))]
 pub fn capture_and_write(
     _dir: &Path,
     _stem: &str,
     _pose_index: u32,
     _t_s: f64,
+    _applied: Option<&virage_model::settings::Snapshot>,
 ) -> Result<SnapshotEntry, String> {
-    Err("headless_disabled".to_owned())
+    Err("snapshots need Windows".to_owned())
 }
 
-#[cfg(all(windows, feature = "interactive"))]
+#[cfg(any(windows, test))]
+fn write_client_capture(
+    dir: &Path,
+    stem: &str,
+    pose_index: u32,
+    t_s: f64,
+    applied: Option<&virage_model::settings::Snapshot>,
+    (w, h, bgra): (u32, u32, Vec<u8>),
+) -> Result<SnapshotEntry, String> {
+    if let Some(s) = applied
+        && s.output != [w, h]
+    {
+        crate::info!(
+            "proof PNG keeps the {w}x{h} client pixels (game output {}x{})",
+            s.output[0],
+            s.output[1]
+        );
+    }
+    let rgb = bgra_to_rgb(&bgra);
+    if rgb.as_chunks::<3>().0.iter().all(|p| p[..] == rgb[..3]) {
+        return Err("blank client image".into());
+    }
+    let mut entry = write_rgb_snapshot(dir, stem, pose_index, t_s, w, h, &rgb)?;
+    entry.render = applied.map(|s| s.render);
+    Ok(entry)
+}
+
+#[cfg(windows)]
 mod win {
     use std::ffi::c_void;
-
-    use windows_sys::Win32::Foundation::{BOOL, HWND, RECT};
+    use windows_sys::Win32::Foundation::{BOOL, HANDLE, HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-        DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    };
 
     const PW_CLIENTONLY: u32 = 0x0000_0001;
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
-    type PrintWindowFn = unsafe extern "system" fn(HWND, windows_sys::Win32::Graphics::Gdi::HDC, u32) -> BOOL;
-
-    fn print_window_fn() -> Option<PrintWindowFn> {
-        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
-        // SAFETY: `user32.dll` is already linked in interactive builds; we only
-        // resolve `PrintWindow` by exact name without loading any new DLL.
-        let h = unsafe { GetModuleHandleW(user32.as_ptr()) };
-        if h.is_null() {
-            return None;
-        }
-        // SAFETY: `h` is a valid loaded module handle for `user32.dll` and `c"PrintWindow"` is NUL-terminated.
-        let p = unsafe { GetProcAddress(h, c"PrintWindow".as_ptr().cast()) }?;
-        // SAFETY: `PrintWindow` matches `PrintWindowFn` on Win64.
-        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, PrintWindowFn>(p) })
-    }
-
     pub(super) fn capture_own_window_bgra() -> Result<(u32, u32, Vec<u8>), String> {
+        // SAFETY: constant NUL-terminated module names. Never load a DLL to
+        // take a picture. Missing desktop APIs simply disable this capture.
+        let (user, gdi) = unsafe {
+            (
+                GetModuleHandleW(windows_sys::w!("user32.dll")),
+                GetModuleHandleW(windows_sys::w!("gdi32.dll")),
+            )
+        };
+        if user.is_null() || gdi.is_null() {
+            return Err("no Windows graphics session available".into());
+        }
+        // Keep the audited signatures next to the exact names. Resolve all
+        // calls before acquiring a DC so a missing export can't leak one.
+        macro_rules! function {
+            ($module:ident, $name:literal, ($($arg:ty),*) -> $out:ty) => {{
+                // SAFETY: non-null handle above, static NUL-terminated name.
+                let address = unsafe { GetProcAddress($module, $name.as_ptr().cast()) }
+                    .ok_or_else(|| format!("{:?} unavailable", $name))?;
+                // SAFETY: each signature below is the corresponding Win32 ABI.
+                unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn($($arg),*) -> $out>(address) }
+            }};
+        }
+        let foreground = function!(user, c"GetForegroundWindow", () -> HWND);
+        let window_pid = function!(user, c"GetWindowThreadProcessId", (HWND, *mut u32) -> u32);
+        let minimized = function!(user, c"IsIconic", (HWND) -> BOOL);
+        let client_rect = function!(user, c"GetClientRect", (HWND, *mut RECT) -> BOOL);
+        let get_dc = function!(user, c"GetDC", (HWND) -> HDC);
+        let release_dc = function!(user, c"ReleaseDC", (HWND, HDC) -> i32);
+        let print = function!(user, c"PrintWindow", (HWND, HDC, u32) -> BOOL);
+        let compatible = function!(gdi, c"CreateCompatibleDC", (HDC) -> HDC);
+        let create_dib = function!(gdi, c"CreateDIBSection", (HDC, *const BITMAPINFO, u32, *mut *mut c_void, HANDLE, u32) -> HBITMAP);
+        let delete_dc = function!(gdi, c"DeleteDC", (HDC) -> BOOL);
+        let delete = function!(gdi, c"DeleteObject", (HGDIOBJ) -> BOOL);
+        let select = function!(gdi, c"SelectObject", (HDC, HGDIOBJ) -> HGDIOBJ);
+        let flush = function!(gdi, c"GdiFlush", () -> BOOL);
         // SAFETY: inspects only the foreground HWND's owning PID and client rect
         // (never enumerates windows or reads window titles).
-        let hwnd = unsafe { GetForegroundWindow() };
+        let hwnd = unsafe { foreground() };
         if hwnd.is_null() {
             return Err("no foreground window".into());
         }
         let mut pid = 0u32;
         // SAFETY: `hwnd` is non-null and `&mut pid` is a valid aligned out-pointer.
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        unsafe { window_pid(hwnd, &mut pid) };
         // SAFETY: `GetCurrentProcessId` is always safe to call.
         if pid != unsafe { GetCurrentProcessId() } {
             return Err("title window is not in the foreground".into());
         }
         // SAFETY: `hwnd` belongs to this process.
-        if unsafe { IsIconic(hwnd) } != 0 {
+        if unsafe { minimized(hwnd) } != 0 {
             return Err("title window is minimized".into());
         }
-        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         // SAFETY: `hwnd` belongs to this process and `&mut rc` is a valid out-pointer.
-        if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+        if unsafe { client_rect(hwnd, &mut rc) } == 0 {
             return Err("GetClientRect failed".into());
         }
         let w = (rc.right - rc.left).max(0) as u32;
         let h = (rc.bottom - rc.top).max(0) as u32;
-        if w == 0 || h == 0 {
-            return Err("title window client area is empty".into());
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 4096 * 2160 {
+            return Err("unsupported title window client size".into());
         }
         let byte_len = (w as usize)
             .checked_mul(h as usize)
@@ -272,13 +233,13 @@ mod win {
 
         // SAFETY: standard Win32 GDI DIB section lifecycle with guaranteed cleanup.
         unsafe {
-            let win_dc = GetDC(hwnd);
+            let win_dc = get_dc(hwnd);
             if win_dc.is_null() {
                 return Err("GetDC failed".into());
             }
-            let mem_dc = CreateCompatibleDC(win_dc);
+            let mem_dc = compatible(win_dc);
             if mem_dc.is_null() {
-                ReleaseDC(hwnd, win_dc);
+                release_dc(hwnd, win_dc);
                 return Err("CreateCompatibleDC failed".into());
             }
             let bmi = BITMAPINFO {
@@ -298,42 +259,54 @@ mod win {
                 bmiColors: [std::mem::zeroed()],
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let dib = create_dib(
+                mem_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
             if dib.is_null() || bits.is_null() {
                 if !dib.is_null() {
-                    DeleteObject(dib);
+                    delete(dib);
                 }
-                DeleteDC(mem_dc);
-                ReleaseDC(hwnd, win_dc);
+                delete_dc(mem_dc);
+                release_dc(hwnd, win_dc);
                 return Err("CreateDIBSection failed".into());
             }
-            let prev = SelectObject(mem_dc, dib);
+            let prev = select(mem_dc, dib);
             let hgdi_error = (-1isize) as *mut c_void;
             if prev.is_null() || prev == hgdi_error {
-                DeleteObject(dib);
-                DeleteDC(mem_dc);
-                ReleaseDC(hwnd, win_dc);
+                delete(dib);
+                delete_dc(mem_dc);
+                release_dc(hwnd, win_dc);
                 return Err("SelectObject failed".into());
             }
             // Strictly fail closed: use `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`
             // only so foreign overlapping (`WS_EX_TOPMOST`) or Alt-Tabbed windows can
             // never bleed into a shareable snapshot (never fall back to `BitBlt`).
-            let ok = match print_window_fn() {
-                Some(pw) => pw(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0,
-                None => false,
-            };
+            let mut owner = 0;
+            let ok = foreground() == hwnd
+                && window_pid(hwnd, &mut owner) != 0
+                && owner == pid
+                && print(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
+                && foreground() == hwnd
+                && minimized(hwnd) == 0
+                && window_pid(hwnd, &mut owner) != 0
+                && owner == pid;
             // Synchronize batched GDI drawing and deselect the DIB before CPU reads of `bits`.
-            GdiFlush();
-            SelectObject(mem_dc, prev);
-            let out = if ok {
+            let flushed = flush() != 0;
+            select(mem_dc, prev);
+            let out = if ok && flushed {
                 let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
                 Ok((w, h, slice.to_vec()))
             } else {
                 Err("PrintWindow failed (refusing BitBlt fallback for privacy)".into())
             };
-            DeleteObject(dib);
-            DeleteDC(mem_dc);
-            ReleaseDC(hwnd, win_dc);
+            delete(dib);
+            delete_dc(mem_dc);
+            release_dc(hwnd, win_dc);
             out
         }
     }
@@ -344,49 +317,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pure_rust_png_encoder_emits_valid_signature_chunks_and_crcs() {
-        let mut rgb = Vec::with_capacity(8 * 4 * 3);
-        for y in 0..4u8 {
-            for x in 0..8u8 {
-                rgb.extend_from_slice(&[x * 30, y * 60, 128]);
-            }
+    fn smaller_foreground_client_keeps_its_own_pixels_and_the_real_render_size() {
+        use virage_model::settings::{Raw, Snapshot};
+        let applied = Snapshot::decode(&Raw {
+            block: crate::settings::tests::sample_block(crate::title::PREFERRED_BASE),
+            output: [3840, 2160],
+            render: [2560, 1440],
+            scaling_applied: 0,
+            pending_apply: false,
+            restart_pending: false,
+        })
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("virage-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440)] {
+            let mut bgra = vec![0x44; (w * h * 4) as usize];
+            bgra[0] = 0xff;
+            let item =
+                write_client_capture(&dir, "run_01", 0, 0.0, Some(&applied), (w, h, bgra)).unwrap();
+            assert_eq!(item.render, Some([2560, 1440]));
+            assert_eq!([item.width, item.height], [w, h]);
+            let reader = png::Decoder::new(std::io::BufReader::new(
+                std::fs::File::open(dir.join(&item.file)).unwrap(),
+            ))
+            .read_info()
+            .unwrap();
+            assert_eq!(reader.info().size(), (w, h));
+            drop(reader);
+            std::fs::remove_file(dir.join(item.file)).unwrap();
         }
-        let png = encode_rgb_png(8, 4, &rgb).unwrap();
-        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-        assert_eq!(&png[12..16], b"IHDR");
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 8);
-        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 4);
-        // Verify every chunk CRC-32 cleanly walks to IEND.
-        let mut off = 8usize;
-        let mut chunks = Vec::new();
-        while off < png.len() {
-            let len = u32::from_be_bytes(png[off..off + 4].try_into().unwrap()) as usize;
-            let kind: [u8; 4] = png[off + 4..off + 8].try_into().unwrap();
-            let data = &png[off + 8..off + 8 + len];
-            let stored = u32::from_be_bytes(png[off + 8 + len..off + 12 + len].try_into().unwrap());
-            assert_eq!(stored, crc32(&kind, data), "CRC mismatch on {:?}", std::str::from_utf8(&kind));
-            chunks.push(kind);
-            off += 12 + len;
-        }
-        assert_eq!(chunks, vec![*b"IHDR", *b"IDAT", *b"IEND"]);
+        let blank = write_client_capture(
+            &dir,
+            "run_01",
+            0,
+            0.0,
+            Some(&applied),
+            (10, 10, vec![0; 400]),
+        );
+        assert!(blank.unwrap_err().contains("blank"));
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
-    fn bgra_scaling_and_snapshot_write_produce_verifiable_sha256() {
-        let (w, h) = (1280u32, 720u32);
-        let bgra = [0x10u8, 0x20, 0x30, 0xFF].repeat((w * h) as usize);
-        let (sw, sh, rgb) = bgra_to_scaled_rgb(&bgra, w, h, MAX_WIDTH).unwrap();
-        assert_eq!((sw, sh), (640, 360));
-        assert_eq!(&rgb[0..3], &[0x30, 0x20, 0x10]);
+    fn one_smallest_attachment_is_marked() {
+        let mut items = [25_000_001, 2_500_000, 1_300_000].map(|n| SnapshotEntry {
+            bytes: Some(n),
+            ..SnapshotEntry::default()
+        });
+        mark_first(&mut items);
+        assert_eq!(items.map(|i| i.send_first), [false, false, true]);
+    }
 
-        let dir = std::env::temp_dir().join(format!("bf-snap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let entry = write_rgb_snapshot(&dir, "run_01", 0, 0.0, sw, sh, &rgb).unwrap();
-        assert_eq!(entry.file, "run_01_snap_01.png");
-        assert_eq!((entry.width, entry.height), (640, 360));
-        let disk = std::fs::read(dir.join(&entry.file)).unwrap();
-        assert_eq!(sha256_hex(&disk), entry.sha256);
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn both_portwatch_sizes_keep_every_pixel_and_fit_one_attachment() {
+        assert_eq!(bgra_to_rgb(&[9, 8, 7, 0, 3, 2, 1, 0]), [7, 8, 9, 1, 2, 3]);
+        assert!(encode_rgb_png(3840, 2160, &[1, 2, 3]).is_err());
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let mut rgb = vec![0; w * h * 3];
+            let mut seed = 169u32;
+            for pixel in rgb.as_chunks_mut::<3>().0 {
+                // Incompressible 4K and a compressible 1080p gradient.
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let value = if w == 3840 { seed >> 8 } else { seed & 255 };
+                pixel.copy_from_slice(&value.to_le_bytes()[..3]);
+            }
+            let bytes = encode_rgb_png(w as u32, h as u32, &rgb).unwrap();
+            println!("{w}x{h}: {} bytes", bytes.len());
+            assert!(bytes.len() <= UPLOAD_LIMIT, "{}", bytes.len());
+            if w == 1920 {
+                assert!(bytes.len() < rgb.len() / 2);
+            }
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut out = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut out).unwrap();
+            assert_eq!((info.width, info.height), (w as u32, h as u32));
+            assert_eq!(info.color_type, png::ColorType::Rgb);
+            assert!(out == rgb);
+        }
     }
 }

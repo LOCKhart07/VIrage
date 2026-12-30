@@ -240,7 +240,7 @@ fn b04_the_report_page_calls_a_mid_run_settings_change_no_fair_match() {
             ultra["graphics"]["hairQuality"] = json!("Ultra");
             r.settings.end = Ok(Snapshot::from_json(&ultra).unwrap());
         }
-        html::ReportRun { group: group.into(), file: "run_01.json".into(), doc: r.to_json(&c), frames: Vec::new(), verified: Some(true), collectors: Vec::new() }
+        html::ReportRun { group: group.into(), file: "run_01.json".into(), doc: r.to_json(&c), frames: Vec::new(), verified: Some(true), collectors: Vec::new(), snapshot_dir: None }
     };
     let page = html::render(&[side("A", false), side("B", true)], "2026-12-13T00:00:00Z").unwrap();
     let d = page_data(&page);

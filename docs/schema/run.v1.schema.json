@@ -648,6 +648,23 @@
     "p95_ms": {
       "$ref": "#/$defs/ms"
     },
+    "gpu_sensors": {
+      "description": "Optional board readings during the measurement, indexed by elapsed seconds. Missing channels stay null.",
+      "type": ["object","null"],
+      "required": ["source","power_limit_w","default_power_limit_w","non_default_limit","columns","samples","summary"],
+      "properties": {
+        "source": {"const":"nvml"},
+        "power_limit_w": {"type":["number","null"],"minimum":0},
+        "default_power_limit_w": {"type":["number","null"],"minimum":0},
+        "non_default_limit": {"type":["boolean","null"]},
+        "columns": {"const":["t_s","temperature_c","graphics_mhz","memory_mhz","power_w"]},
+        "samples": {"type":"array","items":{"type":"array","minItems":5,"maxItems":5,"items":{"type":["number","null"],"minimum":0}}},
+        "summary": {"type":"object"}
+      }
+    },
+    "nvidia_shader_heap_bytes": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 },
+    "native_mode": { "enum": [null, "native_hustler", "native_clancy", "native_local"] },
+    "suspected_fps_cap": { "type": ["integer", "null"], "minimum": 1, "description": "Optional engine FPS limit heuristic, never proof of a limiter." },
     "p99_ms": {
       "$ref": "#/$defs/ms"
     },
@@ -1465,7 +1482,9 @@
               "enum": [
                 "custom",
                 "1080p-standard",
-                "1440p-high"
+                "1440p-high",
+                "portwatch-series-x",
+                "portwatch-series-s"
               ]
             },
             "rated": {
@@ -1480,7 +1499,7 @@
         },
         "seal": {
           "type": "string",
-          "description": "VALIDATED \u00b7 1080P-STANDARD / VALIDATED \u00b7 1440P-HIGH, CUSTOM (NON-COMPLIANT: <reasons>), CUSTOM / UNRANKED (preset custom) or NOT RATED (prewarm run). Also in the CSV header (settings_seal) and the TXT summary."
+          "description": "VALIDATED \u00b7 1080P-STANDARD / VALIDATED \u00b7 1440P-HIGH / VALIDATED \u00b7 PORTWATCH-SERIES-X or PORTWATCH-SERIES-S (append FG not verified for manual review when unknown), CUSTOM (NON-COMPLIANT: <reasons>), CUSTOM / UNRANKED (preset custom) or NOT RATED (prewarm run). Also in the CSV header (settings_seal) and the TXT summary."
         }
       }
     },
@@ -1752,6 +1771,14 @@
                 "type": "integer",
                 "minimum": 1
               },
+              "render": {
+                "type": ["array", "null"],
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "integer", "minimum": 0 }
+              },
+              "bytes": { "type": ["integer", "null"], "minimum": 1 },
+              "send_first": { "type": "boolean" },
               "height": {
                 "type": "integer",
                 "minimum": 1

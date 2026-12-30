@@ -1,4 +1,4 @@
-<h1 align="center">VIrage v1.0 — VIrage × BenchFlight</h1>
+<h1 align="center">VIrage v1.1.0</h1>
 <p align="center"><img src="assets/brand/virage-wordmark.png" alt="VIrage" width="520"></p>
 <p align="center">
   <img src="assets/bench/fast-road.gif" alt="The camera drives the fast road at 150 km/h" width="49%">
@@ -7,7 +7,11 @@
 <p align="center"><sub>Two zones of the <a href="tracks/virage-reference.toml">reference track</a>: the fast road at 150 and 220 km/h and a walk through Jason's house, both replayed the same way on every run.</sub></p>
 <p align="center"><strong>One fair, reproducible in-game benchmark across every compatibility layer — no terminal, no Python, and no save files needed.</strong></p>
 
-> **New in v1.0:** [VIrage](docs/VIRAGE.md) and BenchFlight are now one tool. Player files (`VIrage.asi`, `VIrage.ini`, `VIrage\`), environment overrides (`VIRAGE_*`), document schemas (`virage.*`, version `1.0.0`), the companion app, and `report.html` all use the VIrage name. Old `BenchFlight.*` / `BENCHFLIGHT_*` / `benchflight.*` files and documents stay accepted across 1.x.
+> **New in v1.1.0**
+> Browse for builds and folders in **Test**, manage reports in **Results** and compare up to 20 builds in **Compare**. Hover over charts for live readings. [Share a series as a ZIP](docs/results.md) or inspect possible FPS limits and NVIDIA readings. [Tracks](docs/scenarios.md) can set the camera field of view per pass.
+
+> **Upgrading from BenchFlight**
+> [VIrage](docs/VIRAGE.md) and BenchFlight are now one tool. Player files (`VIrage.asi`, `VIrage.ini`, `VIrage\`), environment overrides (`VIRAGE_*`), document schemas (`virage.*`, version `1.0.0`), the companion app, and `report.html` all use the VIrage name. Old `BenchFlight.*` / `BENCHFLIGHT_*` / `benchflight.*` files and documents stay accepted across 1.x.
 
 ---
 
@@ -19,7 +23,7 @@ You do **not** need Cargo, Rust, Python, Git, or PowerShell. Everything works th
 1. Open the [Releases page](https://github.com/VIrage-bench/VIrage/releases).
 2. Download the bundle that includes **`VIrage-App.exe` and `mods\VIrage.asi`** so one-click install works in Step 4:
    - **`virage-v<version>-headless-win-x64.zip`** — ready-to-use automated bundle (`VIrage-App.exe`, `mods\VIrage.asi`, `mods\VIrage.ini`, and `mods\routes\`; runs a benchmark when you start it from the app and closes the game after the run, without F6 or the live overlay).
-   - *(The interactive **F6 + live overlay** `VIrage.asi` is not part of the v1.0.0 downloads; it is planned for a later version, see [#145](https://github.com/VIrage-bench/VIrage/issues/145). Until then you can build `dist\VIrage-<version>\` yourself with `tools\package.ps1`, see [Building from Source](#building-from-source). If you instead want the command-line multi-zone track runner `virage.exe`, grab `virage-v<version>-win-x64.zip` — see [docs/usage.md](docs/usage.md).)*
+   - *(The interactive **F6 + live overlay** `VIrage.asi` is not part of the v1.1.0 downloads; it is planned for a later version, see [#145](https://github.com/VIrage-bench/VIrage/issues/145). Until then you can build `dist\VIrage-<version>\` yourself with `tools\package.ps1`, see [Building from Source](#building-from-source). If you instead want the command-line multi-zone track runner `virage.exe`, grab `virage-v<version>-win-x64.zip` — see [docs/usage.md](docs/usage.md).)*
 
 ### 2. Unpack (and where to put it)
 1. Right-click the ZIP file → **Extract All…**
@@ -30,10 +34,12 @@ You do **not** need Cargo, Rust, Python, Git, or PowerShell. Everything works th
 ### 3. Open the App
 1. Open the extracted folder and double-click **`VIrage-App.exe`**.
    - *Windows SmartScreen notice:* Because this is an unsigned open-source tool, Windows may show *"Windows protected your PC"*. Click **More info** → **Run anyway**.
-2. The native Windows Companion App opens in **Simple** mode (a clean 4-step workflow: Setup → Install → Run → Result, Dark mode by default with Light toggle in the header, and **`?`** help icons next to settings and metrics). Switch to **Advanced** in the header anytime for multi-profile management, the Benchmark Queue, live A/B settings diff, the Excel/CSV comparison table, and About/Credits.
+2. Use **Test** to choose builds, **Results** to find runs across all profiles and **Compare** to inspect them together. Choose **Settings** to configure your builds. The light and dark themes, Fluxer and GitHub are in the sidebar.
 
 ### 4. Install the Mod (one click)
-1. In the **Profiles** tab, select:
+Use **Browse** next to a path to choose a file or folder. Typing and pasting still work. Cancel leaves the field unchanged. Use **Save** to keep your profile changes.
+
+1. In **Settings** choose a build, then select
    - your port's **`.exe`** (for example `kelvaroq.exe`, `vodka.exe`, `victory.exe`, or `Legend.exe`), and
    - your port's **`mods\`** folder.
 2. Click **`Install / Update Mod + Routes + INI`**.
@@ -44,17 +50,22 @@ You do **not** need Cargo, Rust, Python, Git, or PowerShell. Everything works th
 Don't touch mouse or keyboard while the flight is running:
 
 - **Option A — Launch straight from the app:**
-  1. Open the **Benchmark** tab, choose a route (default: 60-second city flight) and preset, and click **`Start Benchmark Series`** — or queue several runs in the **Benchmark Queue** panel using **`Add to Queue`** and **`Run Queue`**.
+  1. On **Test**, tick one or more builds, choose the picture preset and length, then click **Start test**. For a different route, use **Advanced options**. **Add to queue** lets you schedule multiple setups.
   2. *(Optional: the app waits until your PC is idle so background programs don't ruin your FPS.)*
-- **Option B — Start inside the game with F6** *(not in the v1.0.0 downloads: only with an interactive `VIrage.asi` you built yourself, planned for a later version)*:
+- **Option B — Start inside the game with F6** *(not in the v1.1.0 downloads: only with an interactive `VIrage.asi` you built yourself, planned for a later version)*:
   1. Start your port normally and load into the game world (standing on foot, not in a car, no menu open).
   2. Press **F6** (change the key anytime in the app or `VIrage.ini`).
   3. Wait ~10 s for warm-up, then let the 60 s flight finish (short beeps mark start and end).
   4. Press **F6** again anytime to cancel — your character, camera, time of day, and weather are put back automatically.
 
 ### 6. View Your Results (or Uninstall)
-- **Results:** Open the **Results** tab, select one or more run folders, and click **`Build & Open report.html (N)`** (or double-click `mods\VIrage\results\<date>_<route>\report.html`) to view FPS graphs, 1% and 0.1% lows, your Settings Seal, A/B comparisons, and the side-by-side Excel/CSV comparison table.
-- **Uninstall cleanly:** Open the **Profiles** tab in **`VIrage-App.exe`** and click **`Uninstall Mod`** — it removes only the benchmark files, restores your original `VIrage.ini` backup (or preserves an edited `VIrage.ini` if no backup exists), and leaves your custom/edited routes untouched.
+- Open **Results** and click a build to view its measurements. Select 2 to 20 results and click **Compare**. Filter by build or route, or drag an external results folder onto the window. No paths are required for saved profiles.
+- From one verified result, choose **Match settings** for the same route, verified game settings and reported upscaler, or **Other versions** for a different version of the same reported port. Unknown upscalers still need checking. **Baseline A** switches the reference for the comparison and exports. Open **Compare metric bars** for FPS, lows, P99 and stutter.
+- With four or more results, each build has its own row. Sort by a metric or click a letter to toggle a curve. Use **A only**, then click another letter to isolate a pair. A stays the baseline when you sort. CSV, HTML and image exports include all selected builds.
+- **Export ZIP** packages one verified series. Review the file list and compressed size before saving. Screenshots are optional and their pixels are unchanged. Check them before sharing. The archive has freshly verified copies, a new report and regenerated checksums. The source folder stays unchanged. Idea credit to [Meridian](https://github.com/ERROR890/meridian).
+- **Export HTML / PNG** opens the offline report. Choose **Download PNG** there. Select **Results → Reports** to open or delete a single HTML file. **Deleted reports** offers restore and permanent deletion. The measurements and screenshots stay in their original folders. A deleted HTML file is kept on the same drive until you delete it permanently.
+- The interface is based on [freyandere’s original design and mockups](https://github.com/VIrage-bench/VIrage/issues/167), adapted with permission under GPL-3.0-or-later.
+- **Uninstall cleanly:** Open **Settings** in **`VIrage-App.exe`** and click **`Uninstall Mod`** — it removes only the benchmark files, restores your original `VIrage.ini` backup (or preserves an edited `VIrage.ini` if no backup exists), and leaves your custom/edited routes untouched.
 
 <details>
 <summary><strong>Manual install / uninstall (without opening the Companion App)</strong></summary>
@@ -78,17 +89,25 @@ Don't touch mouse or keyboard while the flight is running:
 
 ## Which ports work
 
-VIrage works on Windows 10/11 x64 with title build **1.0.2.1** (`game_scarlett_master.exe`) across compatibility layers — without modifying game files:
+VIrage works on Windows 10/11 x64 with title build **1.0.2.1** (`game_scarlett_master.exe`) across compatibility layers, without modifying game files.
 
-| Port | Status in v1.0 | Direct boot (no save needed) |
-|---|---|---|
-| **Kelvaroq** | Actively live-validated | Yes (`kelvaroq_on_title_mapped`) |
-| **VODKA** | Actively live-validated | Yes (automatic one-shot entry gate, no save files written) |
-| **Victory** | Supported (no longer actively tested) | Yes (`victory_on_title_mapped`) |
-| **Legend** | Interactive F6, which is not in the v1.0.0 downloads (no longer actively tested) | Save-based interactive mode |
-| **Other 1.0.2.1 ports** | Supported via `mods\` or `*_LOAD_DLLS` | Automatic entry gate or save-based fallback |
+What we tested ourselves, with which version and how VIrage was started. **Works**: we ran it and the verifier passes. **Should work**: not tested by us yet, nothing known against it. **Known issue**: see the linked issue.
 
-> **Tip for first-time interactive runs (F6, not in the v1.0.0 downloads):** If you launch into a brand-new save interactively (without unattended Direct Boot), finish the opening story intro before benchmarking — the intro renders a much lighter scene and can interrupt the flight. Every run records whether the intro was active so results can't be mixed up accidentally.
+| Port | Version tested | How VIrage was started | Status |
+|---|---|---|---|
+| **Coroq** | 1.5.1 | `virage.exe` (`--load-dlls-env COROQ_LOAD_DLLS`) | Works |
+| **LMB** (LarpMoreBetter) | 0.8.1 | `virage.exe` (`--mods-dir`) | Works (set the NVIDIA shader heap first: `larp.exe nv-profile`) |
+| **LMB** | 0.8.1 | Headless `VIrage.asi` left in `mods` | Known issue in 1.0.0 ([#159](https://github.com/VIrage-bench/VIrage/issues/159)), fixed in 1.0.1 |
+| **LMB** | 0.8.1 | VIrage-App with `bin\larp.exe` | Known issue in 1.0.0 ([#166](https://github.com/VIrage-bench/VIrage/issues/166)), fixed in 1.0.1 |
+| **VODKA** | 0.9.0 | `virage.exe` | Works, capped at 30 fps by default ([#144](https://github.com/VIrage-bench/VIrage/issues/144)) |
+| **Kelvaroq** | last release | `virage.exe` | Worked (project stopped) |
+| **Victory** | last release | `virage.exe` | Worked (no longer tested) |
+| **Legend** | 0.4.1 | Headless `VIrage.asi` in `mods` | Known issue: hooks the same camera function, exit code 22 (fix on Legend's side) |
+| **Other 1.0.2.1 ports** | — | `mods\` folder or a `*_LOAD_DLLS` variable | Should work |
+
+Direct boot (no save, no menus) works on every port marked **Works**, through the entry gate or the port's own callback. We update this table when a port is tested again or a new one is added.
+
+> **Tip for first-time interactive runs (F6, not in the v1.1.0 downloads):** If you launch into a brand-new save interactively (without unattended Direct Boot), finish the opening story intro before benchmarking — the intro renders a much lighter scene and can interrupt the flight. Every run records whether the intro was active so results can't be mixed up accidentally.
 
 ---
 
@@ -102,7 +121,7 @@ VIrage works on Windows 10/11 x64 with title build **1.0.2.1** (`game_scarlett_m
 - Multi-zone **VIrage TOML tracks** (`tracks/`): see [docs/scenarios.md](docs/scenarios.md).
 
 ### Live status overlay
-*Interactive build only: not in the v1.0.0 downloads, planned for a later version together with F6.*
+*Interactive build only: not in the v1.1.0 downloads, planned for a later version together with F6.*
 
 A small, click-through panel at the top right of the game window shows progress, warm-up, warnings, and where results were saved. It is a separate Win32 window (never drawn into the game's frames or hooked into D3D12/DXGI).
 
@@ -119,6 +138,8 @@ VIrage reads the game's real in-memory settings at the start and end of every ru
 | `custom` (default) | any | any | `CUSTOM / UNRANKED` |
 | `1080p-standard` | 1920×1080 | Series S | Motion Blur off, Frame Generation off, valid prewarm run, no mid-run changes |
 | `1440p-high` | 2560×1440 | Series X | Motion Blur off, Frame Generation off, valid prewarm run, no mid-run changes |
+
+[PortWatch Series X and S](docs/portwatch.md) check render and output resolution and both RT shadow levels (Ultra on X, Low on S). Each preset runs all seven reference passes with prewarm.
 
 When comparing two runs in `report.html` or the Companion App, identical settings show **`FAIR MATCH (Identical Settings)`**, while any difference lists **`SETTINGS MISMATCH`** with the exact changed options.
 
@@ -154,7 +175,7 @@ Results are written to `mods\VIrage\results\<YYYYMMDD-hhmmssZ>_<route>[_<label>]
 - **Memory (every 0.5 s):** process VRAM, VRAM budget, shared GPU memory, working set, and commit size.
 - **Background load (numbers only):** CPU, RAM, VRAM, and per-engine GPU contention of all other processes, process count (`K32EnumProcesses`), and `CLEAN` vs. `ELEVATED_BACKGROUND_LOAD`. The CPU load of Windows' own `System`, `Memory Compression` and `dwm` (desktop compositor) processes is recorded separately and does not decide the verdict.
 - **Game settings (117 reflected fields):** graphics, advanced, and video blocks, base profile (`Series S` when `HKLM\...\OEM\ConsoleMode == 0x60`, otherwise `Series X`), applied output/render size, and scaling mode.
-- **Optional verification snapshots (`proof_screenshots = true` / `VIRAGE_SNAPSHOTS=1`):** captures up to two downscaled 640×360 post-measurement PNGs via `PrintWindow` only when the game window is in the foreground (never records desktop/other windows; unavailable snapshots stay `[INFO]` and never invalidate a run).
+- **Verification pictures** (`proof_screenshots = true` / `VIRAGE_SNAPSHOTS=1`, automatic with [PortWatch](docs/portwatch.md)) — both DLLs capture up to two PNGs at the foreground game window's actual resolution after measurement. The report flags differences from game output. Compare matching poses offline under **Post-run pictures** in `report.html`. Missing pictures leave the measurement intact. **HDR not tested.**
 - **System info:** Windows build, CPU, RAM, and every GPU with exact driver version.
 
 ### When a run is INVALID
@@ -191,6 +212,8 @@ Launching `VIrage-App.exe` with no arguments opens the Companion App GUI. Passin
 ```powershell
 VIrage-App verify <run_NN.json | result folder>... [--official <sha256>]... [--restore-tolerance <m>]
 VIrage-App report <result folder>... [--out <file>]
+VIrage-App export-zip <series folder> [--screenshots] [--out <new.zip>]
+VIrage-App verify <file.zip>
 VIrage-App check-ini <VIrage.ini>
 VIrage-App check-idle [--max-cpu <pct>] [--max-gpu <pct>] [--min-ram-mib <mib>] [--timeout <s>] [--exclude-pid <pid>] [--game-pid <pid>] [--stream]
 VIrage-App resolve-track <track.toml> [--json]
@@ -310,7 +333,7 @@ powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Headless
 VIrage's full Git history is mirrored on [Radicle](https://radicle.dev), a peer-to-peer code network. If this GitHub repository ever becomes unavailable, the code, all branches and all release tags stay available there.
 
 - **Repository ID:** `rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A`
-- **Browse it:** <https://radicle.network/nodes/radicle.nvds.be/rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A>
+- **Browse it:** each server below keeps its own copy, so if one is offline or late, try another: [radicle.jobby.work](https://radicle.network/nodes/radicle.jobby.work/rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A), [radicle.blackprism.org](https://radicle.network/nodes/radicle.blackprism.org/rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A) or [radicle.jarg.io](https://radicle.network/nodes/radicle.jarg.io/rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A).
 - **Clone it** (needs the [Radicle CLI](https://radicle.dev/install)): `rad clone rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A`
 - **Help keep it online:** `rad seed rad:z3bSg6zb7w1REcpgmD8Uxxmaw3c9A` on any machine running a Radicle node.
 
@@ -326,4 +349,4 @@ VIrage / BenchFlight is free software under the GNU General Public License, vers
 
 This is an independent project. It is not affiliated with, endorsed by, or connected to the developer or publisher of the game, or to any of the compatibility layers it runs on. All trademarks belong to their owners.
 
-This repository contains no game files, no game assets, no game data, and no proprietary SDKs. So that the mod can verify the exact build before it touches anything, `crates/asi/src/title.rs` records addresses, structure offsets and 29 byte sequences copied from the game executable (1322 bytes in total): the entries of the functions VIrage hooks or calls, two identity anchors, and excerpts of the settings manager's and the script scheduler's code from which unit tests prove every address and offset VIrage reads there. For unattended direct boot, `crates/asi/src/title/direct.rs` adds 11 expected byte sequences (196 bytes in total), including two padding ranges. The patcher checks the originals before changing code in memory and uses them for rollback. Unit tests keep both counts exact. VIrage needs a legally obtained copy of the game and a compatibility layer, neither of which is provided here.
+This repository contains no game files, no game assets, no game data, and no proprietary SDKs. So that the mod can verify the exact build before it touches anything, `crates/asi/src/title.rs` records addresses, structure offsets and 33 byte sequences copied from the game executable (1399 bytes in total): the entries of the functions VIrage hooks or calls, two identity anchors, excerpts of the idle camera's timer code, and excerpts of the settings manager's and the script scheduler's code from which unit tests prove every address and offset VIrage reads there. For unattended direct boot, `crates/asi/src/title/direct.rs` adds 11 expected byte sequences (196 bytes in total), including two padding ranges. The patcher checks the originals before changing code in memory and uses them for rollback. Unit tests keep both counts exact. VIrage needs a legally obtained copy of the game and a compatibility layer, neither of which is provided here.

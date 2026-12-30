@@ -61,8 +61,9 @@ impl Session {
             return Err(format!("build check failed: {}", check.problems().join("; ")));
         }
         // SAFETY: the image and every site were verified just above; the
-        // start-up entries only if their own sites and globals checked out.
-        let access = unsafe { crate::game::Title::new(img.base, check.startup_ready()) };
+        // start-up entries and the idle camera only if their own sites and
+        // globals checked out.
+        let access = unsafe { crate::game::Title::new(img.base, check.startup_ready(), check.idle_ready()) };
         let rt = runtime::init(access)?;
         Ok(Self { port: port.name, data_dir: port.data_dir, module: port.module, check, rt })
     }
@@ -87,6 +88,9 @@ impl Session {
         info!("title build {} verification: passed", title::BUILD_NAME);
         if !check.startup_ready() {
             warn!("start-up scripts: not noted ({})", check.startup_problems().join("; "));
+        }
+        if !check.idle_ready() {
+            warn!("idle camera: not handled ({})", check.idle_problems().join("; "));
         }
         let host_name = file_name_of(&paths.host_exe);
         let system = sysinfo::collect(None, &host_name);
@@ -138,6 +142,8 @@ fn session_config(
     let mut c = Config::parse(&ini.map_or(SHIPPED_INI.into(), String::from_utf8_lossy), warnings);
     c.apply_env(env, warnings);
     configure(&mut c);
+    // A PortWatch preset fixes the route and the runs, over the port's too.
+    c.apply_portwatch();
     if c.auto_start || c.exit_after_run {
         // Both belong to an unattended run, which needs a start without the
         // player's save. This port has none, so a series starts by hand only.
@@ -248,6 +254,7 @@ impl Fixed {
             system: self.system.clone(),
             mod_sha256: self.mod_sha256.clone(),
             port_sha256: self.port_sha256.clone(),
+            shader_heap_bytes: None,
             notes,
             dxgi: None,
             settings: Reader::new(&self.check),
@@ -281,6 +288,20 @@ mod tests {
         // What this port does not have is not in the run's settings either.
         let j = virage_model::report::config_json(&c);
         assert_eq!((j["hotkey"].as_str(), j["overlay"].as_str(), j["beep"].as_bool()), (Some(""), Some("off"), Some(false)));
+    }
+
+    #[test]
+    fn a_portwatch_preset_keeps_its_route_and_runs() {
+        let ini = b"[VIrage]\npreset = portwatch-series-x\n";
+        let mut warnings = Vec::new();
+        let port = |c: &mut Config| {
+            c.route = r"routes\city_60s.flight".into();
+            c.measured_runs = 5;
+        };
+        let c = session_config(Some(ini), |_| None, port, &mut warnings);
+        assert_eq!(c.route, Path::new(virage_model::track::REFERENCE_PATH));
+        assert_eq!((c.measured_runs, c.warmup_runs), (1, Some(1)));
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

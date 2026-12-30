@@ -247,10 +247,15 @@ pub fn check_target_safe(mods_dir: &Path, game_dir: Option<&Path>) -> Result<(),
         return Err("mods folder path is empty".to_owned());
     }
     if is_unc_or_device(mods_dir) {
-        return Err("refused: network (UNC) or device paths are not allowed for mod installs".to_owned());
+        return Err(
+            "refused: network (UNC) or device paths are not allowed for mod installs".to_owned(),
+        );
     }
     if is_drive_relative(mods_dir) {
-        return Err("refused: drive-relative paths (e.g. D:mods) are ambiguous; use a full folder path".to_owned());
+        return Err(
+            "refused: drive-relative paths (e.g. D:mods) are ambiguous; use a full folder path"
+                .to_owned(),
+        );
     }
     if is_bare_root(mods_dir) {
         return Err("refused: cannot install directly into a bare drive root".to_owned());
@@ -313,7 +318,9 @@ pub fn list_ini_backups(mods_dir: &Path) -> Vec<PathBuf> {
             } else if name == LEGACY_ORIGINAL_INI_BACKUP {
                 legacy_orig = Some(p);
                 None
-            } else if name.starts_with("VIrage.ini.bak.") || name.starts_with("BenchFlight.ini.bak.") {
+            } else if name.starts_with("VIrage.ini.bak.")
+                || name.starts_with("BenchFlight.ini.bak.")
+            {
                 Some(p)
             } else {
                 None
@@ -328,12 +335,61 @@ pub fn list_ini_backups(mods_dir: &Path) -> Vec<PathBuf> {
     backups
 }
 
+// Keep the reference bytes identical to the release, even when installing
+// from the standalone App. Never overwrite another track with the same name.
+const REFERENCE_FILES: &[(&str, &[u8])] = &[
+    ("tracks/virage-reference.toml", include_bytes!("../../../tracks/virage-reference.toml")),
+    ("tracks/zones/abismo-key-road.toml", include_bytes!("../../../tracks/zones/abismo-key-road.toml")),
+    ("tracks/zones/vice-city-downtown-1.toml", include_bytes!("../../../tracks/zones/vice-city-downtown-1.toml")),
+    ("tracks/zones/atlantic-coast.toml", include_bytes!("../../../tracks/zones/atlantic-coast.toml")),
+    ("tracks/zones/port-gellhorn-road.toml", include_bytes!("../../../tracks/zones/port-gellhorn-road.toml")),
+    ("tracks/zones/jason-house.toml", include_bytes!("../../../tracks/zones/jason-house.toml")),
+    ("tracks/zones/fast-drive.toml", include_bytes!("../../../tracks/zones/fast-drive.toml")),
+];
+
+fn check_track_dirs(mods: &Path, game: Option<&Path>) -> Result<(), String> {
+    for subdir in ["tracks", "tracks/zones"] {
+        let path = mods.join(subdir);
+        check_target_safe(&path, game)?;
+        if let Ok(meta) = path.symlink_metadata() {
+            if !meta.is_dir() || !path_is_inside(&path, mods) {
+                return Err(format!("invalid track folder {subdir}"));
+            }
+            #[cfg(windows)]
+            if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+                return Err(format!("refused redirected track folder {subdir}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn track_matches(path: &Path, bytes: &[u8]) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        && std::fs::read(path).is_ok_and(|data| data == bytes)
+}
+
+fn install_tracks(mods: &Path, game: Option<&Path>, required: bool) -> Result<(), String> {
+    check_track_dirs(mods, game)?;
+    std::fs::create_dir_all(mods.join("tracks/zones")).map_err(|e| e.to_string())?;
+    for &(file, bytes) in REFERENCE_FILES {
+        let path = mods.join(file);
+        if path.is_symlink() || path.try_exists().map_err(|e| e.to_string())? {
+            if required && !track_matches(&path, bytes) {
+                return Err(format!("Custom track at {file}. Move it aside before installing the reference track."));
+            }
+        } else {
+            write_atomic_file(&path, bytes)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_atomic_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = dst.parent().ok_or_else(|| format!("invalid target path {}", dst.display()))?;
-    let name = dst
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("invalid target path {}", dst.display()))?;
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = parent.join(format!(".{name}.bf-tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes)
         .map_err(|e| format!("cannot write temporary file {}: {e}", tmp.display()))?;
@@ -381,19 +437,33 @@ fn is_unmodified_shipped_ini_bytes(bytes: &[u8]) -> bool {
     let Some(lf) = normalize_ini_lf(bytes) else {
         return false;
     };
-    SHIPPED_INIS.iter().any(|shipped| shipped.replace("\r\n", "\n") == lf)
+    SHIPPED_INIS
+        .iter()
+        .any(|shipped| shipped.replace("\r\n", "\n") == lf)
 }
 
 fn is_unmodified_managed_ini(path: &Path) -> bool {
-    std::fs::read(path).map(|b| is_unmodified_managed_ini_bytes(&b)).unwrap_or(false)
+    std::fs::read(path)
+        .map(|b| is_unmodified_managed_ini_bytes(&b))
+        .unwrap_or(false)
 }
 
 fn unique_backup_path(mods_dir: &Path, timestamp_tag: &str) -> Result<PathBuf, String> {
     let clean: String = timestamp_tag
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
-    let tag = if clean.is_empty() { "backup".to_owned() } else { clean };
+    let tag = if clean.is_empty() {
+        "backup".to_owned()
+    } else {
+        clean
+    };
     let first = mods_dir.join(format!("{INI_NAME}.bak.{tag}"));
     if !first.exists() {
         return Ok(first);
@@ -427,7 +497,10 @@ pub fn install_mod(
 ) -> Result<InstallReport, String> {
     check_target_safe(mods_dir, game_dir)?;
     if !source_asi.is_file() {
-        return Err(format!("source mod binary not found: {}", source_asi.display()));
+        return Err(format!(
+            "source mod binary not found: {}",
+            source_asi.display()
+        ));
     }
     let asi_bytes = std::fs::read(source_asi)
         .map_err(|e| format!("cannot read {}: {e}", source_asi.display()))?;
@@ -439,7 +512,10 @@ pub fn install_mod(
     let mut warnings = Vec::new();
     let _ = Config::parse(&ini_lf, &mut warnings);
     if !warnings.is_empty() {
-        return Err(format!("rendered {INI_NAME} failed validation: {}", warnings.join("; ")));
+        return Err(format!(
+            "rendered {INI_NAME} failed validation: {}",
+            warnings.join("; ")
+        ));
     }
     let ini_crlf = ini_lf.replace('\n', "\r\n");
 
@@ -447,6 +523,7 @@ pub fn install_mod(
     std::fs::create_dir_all(&routes_dir)
         .map_err(|e| format!("cannot create {}: {e}", routes_dir.display()))?;
 
+    install_tracks(mods_dir, game_dir, config.preset.is_portwatch())?;
     let asi_path = mods_dir.join(ASI_NAME);
     write_atomic_file(&asi_path, &asi_bytes)?;
 
@@ -462,7 +539,11 @@ pub fn install_mod(
     let ini_path = mods_dir.join(INI_NAME);
     let legacy_ini = mods_dir.join(LEGACY_INI_NAME);
     // The INI the player has now: VIrage.ini, else an old BenchFlight.ini.
-    let existing_ini = if ini_path.is_file() { ini_path.clone() } else { legacy_ini.clone() };
+    let existing_ini = if ini_path.is_file() {
+        ini_path.clone()
+    } else {
+        legacy_ini.clone()
+    };
     let orig_bak = mods_dir.join(ORIGINAL_INI_BACKUP);
     let backup_path = if existing_ini.is_file() && !is_unmodified_managed_ini(&existing_ini) {
         let existing_bytes = std::fs::read(&existing_ini)
@@ -485,9 +566,13 @@ pub fn install_mod(
     let mut removed_legacy = Vec::new();
     let legacy_asi = mods_dir.join(LEGACY_ASI_NAME);
     let legacy_ini_moved = existing_ini == legacy_ini;
-    for old in [Some(legacy_asi), legacy_ini_moved.then_some(legacy_ini)].into_iter().flatten() {
+    for old in [Some(legacy_asi), legacy_ini_moved.then_some(legacy_ini)]
+        .into_iter()
+        .flatten()
+    {
         if old.is_file() {
-            std::fs::remove_file(&old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
+            std::fs::remove_file(&old)
+                .map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
             removed_legacy.push(old);
         }
     }
@@ -503,10 +588,16 @@ pub fn install_mod(
 }
 
 /// Restores the most recent `VIrage.ini.bak.*` back over `VIrage.ini`.
-pub fn restore_latest_ini_backup(mods_dir: &Path, game_dir: Option<&Path>) -> Result<PathBuf, String> {
+pub fn restore_latest_ini_backup(
+    mods_dir: &Path,
+    game_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     check_target_safe(mods_dir, game_dir)?;
     let Some(latest) = list_ini_backups(mods_dir).into_iter().next() else {
-        return Err(format!("no {INI_NAME} backup found in {}", mods_dir.display()));
+        return Err(format!(
+            "no {INI_NAME} backup found in {}",
+            mods_dir.display()
+        ));
     };
     let ini_path = mods_dir.join(INI_NAME);
     std::fs::copy(&latest, &ini_path)
@@ -525,6 +616,13 @@ pub fn uninstall_mod(
     restore_backup: bool,
 ) -> Result<UninstallReport, String> {
     check_target_safe(mods_dir, game_dir)?;
+    check_track_dirs(mods_dir, game_dir)?;
+    for &(file, bytes) in REFERENCE_FILES {
+        let path = mods_dir.join(file);
+        if track_matches(&path, bytes) {
+            std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+    }
     let mut removed_asi = false;
     for name in [ASI_NAME, LEGACY_ASI_NAME] {
         let asi_path = mods_dir.join(name);
@@ -562,8 +660,11 @@ pub fn uninstall_mod(
         if p.is_file() {
             let on_disk = std::fs::read(&p)
                 .map_err(|e| format!("cannot read {} before uninstall: {e}", p.display()))?;
-            if is_unmodified_managed_ini_bytes(&on_disk) || is_unmodified_shipped_ini_bytes(&on_disk) {
-                std::fs::remove_file(&p).map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
+            if is_unmodified_managed_ini_bytes(&on_disk)
+                || is_unmodified_shipped_ini_bytes(&on_disk)
+            {
+                std::fs::remove_file(&p)
+                    .map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
                 (true, false)
             } else {
                 (false, true)
@@ -579,8 +680,7 @@ pub fn uninstall_mod(
         let on_disk = std::fs::read(p)
             .map_err(|e| format!("cannot read {} before uninstall: {e}", p.display()))?;
         if is_unmodified_managed_ini_bytes(&on_disk) || is_unmodified_shipped_ini_bytes(&on_disk) {
-            std::fs::remove_file(p)
-                .map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
+            std::fs::remove_file(p).map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
             Ok((true, false))
         } else {
             // Preserve user-edited VIrage.ini when no backup is being restored.
@@ -648,19 +748,39 @@ mod tests {
         assert!(check_target_safe(Path::new(r"\??\C:\Games\Title"), Some(&game)).is_err());
         assert!(check_target_safe(Path::new(r"C:\"), Some(&game)).is_err());
         assert!(check_target_safe(Path::new("D:mods"), Some(&game)).is_err());
-        assert!(check_target_safe(Path::new(r"D:\..\Games\Title\mods"), Some(Path::new(r"D:\Games\Title"))).is_err());
-        assert!(check_target_safe(
-            Path::new(r"D:\Jeux VIDÉO\Title\mods"),
-            Some(Path::new(r"D:\Jeux Vidéo\Title"))
-        ).is_err());
+        assert!(
+            check_target_safe(
+                Path::new(r"D:\..\Games\Title\mods"),
+                Some(Path::new(r"D:\Games\Title"))
+            )
+            .is_err()
+        );
+        assert!(
+            check_target_safe(
+                Path::new(r"D:\Jeux VIDÉO\Title\mods"),
+                Some(Path::new(r"D:\Jeux Vidéo\Title"))
+            )
+            .is_err()
+        );
         assert!(check_target_safe(&game.join("nonexistent").join(".."), Some(&game)).is_err());
         assert_eq!(
             parse_windows_drive_lexical(r"D:\..\Games\Title\mods"),
-            Some(vec!["d:".into(), "/".into(), "games".into(), "title".into(), "mods".into()])
+            Some(vec![
+                "d:".into(),
+                "/".into(),
+                "games".into(),
+                "title".into(),
+                "mods".into()
+            ])
         );
         assert_eq!(
             parse_windows_drive_lexical(r"\\?\D:/Jeux VIDÉO/Title"),
-            Some(vec!["d:".into(), "/".into(), "jeux vidéo".into(), "title".into()])
+            Some(vec![
+                "d:".into(),
+                "/".into(),
+                "jeux vidéo".into(),
+                "title".into()
+            ])
         );
         assert!(check_target_safe(&isolated, Some(&game)).is_ok());
 
@@ -689,7 +809,11 @@ mod tests {
         let original_ini = "; my custom ini\r\n[BenchFlight]\r\nhotkey = F8\r\n";
         std::fs::write(mods_dir.join("VIrage.ini"), original_ini).unwrap();
         std::fs::create_dir_all(mods_dir.join("routes")).unwrap();
-        std::fs::write(mods_dir.join("routes").join("user_custom.flight"), "name user\n").unwrap();
+        std::fs::write(
+            mods_dir.join("routes").join("user_custom.flight"),
+            "name user\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(mods_dir.join("VIrage").join("results")).unwrap();
         std::fs::write(
             mods_dir.join("VIrage").join("results").join("keep.txt"),
@@ -697,17 +821,48 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = Config { measured_runs: 4, ..Config::default() };
-        let rep = install_mod(&fake_asi, &mods_dir, Some(&game_dir), &cfg, "20261215-120000").unwrap();
+        let cfg = Config {
+            measured_runs: 4,
+            ..Config::default()
+        };
+        let rep = install_mod(
+            &fake_asi,
+            &mods_dir,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120000",
+        )
+        .unwrap();
         assert_eq!(rep.asi_sha256, sha256_hex(b"FAKE-ASI-PAYLOAD"));
         assert_eq!(rep.routes_written, SHIPPED_ROUTES.len());
-        let bak = rep.backup_path.expect("existing VIrage.ini must be backed up");
-        assert_eq!(bak.file_name().and_then(|n| n.to_str()), Some(ORIGINAL_INI_BACKUP));
+        let reference = mods_dir.join(virage_model::track::REFERENCE_PATH);
+        let track = virage_model::track::resolve_track(&reference).unwrap();
+        assert_eq!(track.sha256, virage_model::track::REFERENCE_SHA256);
+        assert_eq!(track.passes.len(), 7);
+        std::fs::write(&reference, b"user edited track").unwrap();
+        install_tracks(&mods_dir, Some(&game_dir), false).unwrap();
+        assert!(install_tracks(&mods_dir, Some(&game_dir), true).is_err());
+        assert_eq!(std::fs::read(&reference).unwrap(), b"user edited track");
+        std::fs::write(&reference, REFERENCE_FILES[0].1).unwrap();
+        let bak = rep
+            .backup_path
+            .expect("existing VIrage.ini must be backed up");
+        assert_eq!(
+            bak.file_name().and_then(|n| n.to_str()),
+            Some(ORIGINAL_INI_BACKUP)
+        );
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), original_ini);
 
         // Second install updates the managed INI without overwriting the original
         // backup or creating a spurious backup of BenchFlight's own generated INI.
-        let rep2 = install_mod(&fake_asi, &mods_dir, Some(&game_dir), &cfg, "20261215-120001").unwrap();
+        let rep2 = install_mod(
+            &fake_asi,
+            &mods_dir,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120001",
+        )
+        .unwrap();
         assert!(rep2.backup_path.is_none());
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), original_ini);
 
@@ -721,36 +876,77 @@ mod tests {
         // Restore original backup manually restores the genuine pre-install user INI.
         let restored_path = restore_latest_ini_backup(&mods_dir, Some(&game_dir)).unwrap();
         assert_eq!(restored_path, bak);
-        assert_eq!(std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(), original_ini);
+        assert_eq!(
+            std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(),
+            original_ini
+        );
 
         // Re-install over the restored user INI preserves `.orig` untouched and
         // takes a secondary timestamped snapshot, while uninstall still restores `.orig`.
-        let _ = install_mod(&fake_asi, &mods_dir, Some(&game_dir), &cfg, "20261215-120002").unwrap();
+        let _ = install_mod(
+            &fake_asi,
+            &mods_dir,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120002",
+        )
+        .unwrap();
         let un = uninstall_mod(&mods_dir, Some(&game_dir), true).unwrap();
         assert!(un.removed_asi);
         assert_eq!(un.removed_routes, SHIPPED_ROUTES.len());
+        assert!(!reference.exists());
         assert_eq!(un.restored_backup.as_ref(), Some(&bak));
-        assert_eq!(std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(), original_ini);
+        assert_eq!(
+            std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(),
+            original_ini
+        );
         assert!(!mods_dir.join("VIrage.asi").exists());
         assert!(mods_dir.join("routes").join("user_custom.flight").is_file());
-        assert!(mods_dir.join("VIrage").join("results").join("keep.txt").is_file());
+        assert!(
+            mods_dir
+                .join("VIrage")
+                .join("results")
+                .join("keep.txt")
+                .is_file()
+        );
 
         // Fresh port (no pre-existing VIrage.ini): even after double-install,
         // uninstall removes VIrage.ini cleanly with zero leftover backups,
         // and preserves any shipped route that the user edited.
         let fresh_mods = root.join("fresh_port").join("mods");
         std::fs::create_dir_all(&fresh_mods).unwrap();
-        let f1 = install_mod(&fake_asi, &fresh_mods, Some(&game_dir), &cfg, "20261215-120000").unwrap();
-        let f2 = install_mod(&fake_asi, &fresh_mods, Some(&game_dir), &cfg, "20261215-120001").unwrap();
+        let f1 = install_mod(
+            &fake_asi,
+            &fresh_mods,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120000",
+        )
+        .unwrap();
+        let f2 = install_mod(
+            &fake_asi,
+            &fresh_mods,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120001",
+        )
+        .unwrap();
         assert!(f1.backup_path.is_none() && f2.backup_path.is_none());
         assert!(list_ini_backups(&fresh_mods).is_empty());
         let edited_route = fresh_mods.join("routes").join(SHIPPED_ROUTES[0].0);
         std::fs::write(&edited_route, "# user customized route\nname custom\n").unwrap();
         let un_fresh = uninstall_mod(&fresh_mods, Some(&game_dir), true).unwrap();
-        assert!(un_fresh.removed_ini && !un_fresh.preserved_modified_ini && un_fresh.restored_backup.is_none());
+        assert!(
+            un_fresh.removed_ini
+                && !un_fresh.preserved_modified_ini
+                && un_fresh.restored_backup.is_none()
+        );
         assert_eq!(un_fresh.removed_routes, SHIPPED_ROUTES.len() - 1);
         assert_eq!(un_fresh.preserved_modified_routes, 1);
-        assert!(edited_route.is_file(), "edited shipped route must be preserved on uninstall");
+        assert!(
+            edited_route.is_file(),
+            "edited shipped route must be preserved on uninstall"
+        );
         assert!(!fresh_mods.join("VIrage.ini").exists());
 
         // Without any backup: unmodified shipped INI is removed, while a
@@ -766,20 +962,44 @@ mod tests {
         std::fs::write(manual_mods.join("VIrage.ini"), &edited_shipped).unwrap();
         let un_edited_shipped = uninstall_mod(&manual_mods, Some(&game_dir), true).unwrap();
         assert!(!un_edited_shipped.removed_ini && un_edited_shipped.preserved_modified_ini);
-        assert_eq!(std::fs::read_to_string(manual_mods.join("VIrage.ini")).unwrap(), edited_shipped);
+        assert_eq!(
+            std::fs::read_to_string(manual_mods.join("VIrage.ini")).unwrap(),
+            edited_shipped
+        );
 
         let edited_managed_mods = root.join("edited_managed_port").join("mods");
         std::fs::create_dir_all(&edited_managed_mods).unwrap();
-        let _ = install_mod(&fake_asi, &edited_managed_mods, Some(&game_dir), &cfg, "20261215-120000").unwrap();
-        let mut managed_text = std::fs::read_to_string(edited_managed_mods.join("VIrage.ini")).unwrap();
+        let _ = install_mod(
+            &fake_asi,
+            &edited_managed_mods,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120000",
+        )
+        .unwrap();
+        let mut managed_text =
+            std::fs::read_to_string(edited_managed_mods.join("VIrage.ini")).unwrap();
         managed_text.push_str("; user hand edit\r\n");
         std::fs::write(edited_managed_mods.join("VIrage.ini"), &managed_text).unwrap();
         let un_edited_managed = uninstall_mod(&edited_managed_mods, Some(&game_dir), true).unwrap();
         assert!(!un_edited_managed.removed_ini && un_edited_managed.preserved_modified_ini);
-        assert_eq!(std::fs::read_to_string(edited_managed_mods.join("VIrage.ini")).unwrap(), managed_text);
+        assert_eq!(
+            std::fs::read_to_string(edited_managed_mods.join("VIrage.ini")).unwrap(),
+            managed_text
+        );
         // Re-installing over a hand-edited managed INI backs up the user's edits.
-        let rep_backup = install_mod(&fake_asi, &edited_managed_mods, Some(&game_dir), &cfg, "20261215-120005").unwrap();
-        assert!(rep_backup.backup_path.is_some(), "hand-edited managed INI must be backed up on reinstall");
+        let rep_backup = install_mod(
+            &fake_asi,
+            &edited_managed_mods,
+            Some(&game_dir),
+            &cfg,
+            "20261215-120005",
+        )
+        .unwrap();
+        assert!(
+            rep_backup.backup_path.is_some(),
+            "hand-edited managed INI must be backed up on reinstall"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -796,24 +1016,51 @@ mod tests {
         std::fs::write(mods_dir.join("BenchFlight.asi"), b"OLD").unwrap();
         let edited = "[BenchFlight]\r\nmeasured_runs = 5\r\n";
         std::fs::write(mods_dir.join("BenchFlight.ini"), edited).unwrap();
-        std::fs::write(mods_dir.join("BenchFlight").join("results").join("keep.txt"), "old").unwrap();
+        std::fs::write(
+            mods_dir
+                .join("BenchFlight")
+                .join("results")
+                .join("keep.txt"),
+            "old",
+        )
+        .unwrap();
 
         let rep = install_mod(&src, &mods_dir, None, &Config::default(), "t1").unwrap();
         assert_eq!(rep.asi_path, mods_dir.join("VIrage.asi"));
         assert_eq!(rep.ini_path, mods_dir.join("VIrage.ini"));
         // The edited INI is kept as the original backup; the old files are gone.
-        let bak = rep.backup_path.expect("an edited BenchFlight.ini is backed up");
+        let bak = rep
+            .backup_path
+            .expect("an edited BenchFlight.ini is backed up");
         assert_eq!(bak, mods_dir.join("VIrage.ini.bak.orig"));
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), edited);
-        assert_eq!(rep.removed_legacy, [mods_dir.join("BenchFlight.asi"), mods_dir.join("BenchFlight.ini")]);
-        assert!(!mods_dir.join("BenchFlight.asi").exists() && !mods_dir.join("BenchFlight.ini").exists());
-        assert!(mods_dir.join("BenchFlight").join("results").join("keep.txt").is_file());
+        assert_eq!(
+            rep.removed_legacy,
+            [
+                mods_dir.join("BenchFlight.asi"),
+                mods_dir.join("BenchFlight.ini")
+            ]
+        );
+        assert!(
+            !mods_dir.join("BenchFlight.asi").exists()
+                && !mods_dir.join("BenchFlight.ini").exists()
+        );
+        assert!(
+            mods_dir
+                .join("BenchFlight")
+                .join("results")
+                .join("keep.txt")
+                .is_file()
+        );
         // The backup restores into VIrage.ini.
         assert_eq!(list_ini_backups(&mods_dir), std::slice::from_ref(&bak));
         let un = uninstall_mod(&mods_dir, None, true).unwrap();
         assert!(un.removed_asi);
         assert_eq!(un.restored_backup, Some(bak));
-        assert_eq!(std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(), edited);
+        assert_eq!(
+            std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(),
+            edited
+        );
 
         // An old install never moved over: uninstall removes BenchFlight.asi and
         // an unmodified shipped BenchFlight.ini, and keeps an older backup listed.
@@ -822,7 +1069,10 @@ mod tests {
         std::fs::write(old.join("BenchFlight.asi"), b"OLD").unwrap();
         std::fs::write(old.join("BenchFlight.ini"), SHIPPED_INIS[0]).unwrap();
         std::fs::write(old.join("BenchFlight.ini.bak.orig"), "mine").unwrap();
-        assert_eq!(list_ini_backups(&old), [old.join("BenchFlight.ini.bak.orig")]);
+        assert_eq!(
+            list_ini_backups(&old),
+            [old.join("BenchFlight.ini.bak.orig")]
+        );
         let un = uninstall_mod(&old, None, false).unwrap();
         assert!(un.removed_asi && un.removed_ini && !un.preserved_modified_ini);
         assert!(!old.join("BenchFlight.asi").exists() && !old.join("BenchFlight.ini").exists());

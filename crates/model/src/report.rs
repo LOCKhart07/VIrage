@@ -233,6 +233,7 @@ pub struct TelemetrySample {
 /// Memory telemetry sampled every [`TELEMETRY_INTERVAL_S`] during the flight.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Telemetry {
+    pub gpu: crate::gpu::Readings,
     /// `dxgi+psapi`, `psapi` (no DXGI adapter usable), `procfs` (Linux) or
     /// empty (not sampled).
     pub source: String,
@@ -421,6 +422,9 @@ pub struct SnapshotEntry {
     pub sha256: String,
     pub width: u32,
     pub height: u32,
+    pub render: Option<[u32; 2]>,
+    pub bytes: Option<u64>,
+    pub send_first: bool,
 }
 
 impl SnapshotEntry {
@@ -432,11 +436,26 @@ impl SnapshotEntry {
             "sha256": self.sha256,
             "width": self.width,
             "height": self.height,
+            "render": self.render,
+            "bytes": self.bytes,
+            "send_first": self.send_first,
         })
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
         Some(Self {
+            render: match v.get("render") {
+                None | Some(Value::Null) => None,
+                Some(size) => Some(serde_json::from_value(size.clone()).ok()?),
+            },
+            bytes: match v.get("bytes") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(n.as_u64()?),
+            },
+            send_first: match v.get("send_first") {
+                None => false,
+                Some(x) => x.as_bool()?,
+            },
             pose_index: u32::try_from(v.get("pose_index")?.as_u64()?).ok()?,
             t_s: v.get("t_s")?.as_f64()?,
             file: v.get("file")?.as_str()?.to_owned(),
@@ -635,6 +654,8 @@ pub struct RunReport {
     pub passes: Vec<PassSummary>,
     /// The port's own settings for this run (`docs/port-settings.md`);
     /// `None` when not recorded.
+    pub nvidia_shader_heap_bytes: Option<u32>,
+    pub native_mode: Option<String>,
     pub port_settings: Option<crate::port_settings::PortSettings>,
     /// External collector metrics summarized over this run's sample window
     /// `[capture_start_qpc_ns, capture_end_qpc_ns)` (`docs/collectors.md`).
@@ -838,6 +859,53 @@ pub fn config_json(c: &Config) -> Value {
     })
 }
 
+/// Conservative advisory for measured engine frames, independent of presentation.
+pub fn suspected_cap(doc: &Value) -> Option<u32> {
+    if !doc["valid"].as_bool()? || doc["is_warmup_run"].as_bool()==Some(true)
+        || doc["frames"].as_u64()? < 120 || doc["duration_s"].as_f64()? < 5.0 {return None;}
+    let fps=doc["avg_fps"].as_f64()?;
+    let cap=[24_u32,25,30,40,45,48,50,60,72,75,80,85,90,100,120,125,144,150,160,165,180,200,240,300,360,480]
+        .into_iter().find(|&v|(fps/f64::from(v)-1.).abs() <= 0.003)?;
+    let target = 1000. / f64::from(cap);
+    // A real limiter can alternate short and long frames. Look at the
+    // upper tail, not consecutive-frame differences or the median.
+    // If even P95 is faster than the target, isolated stalls can pull
+    // the average down to a common cap. Retain the old lower tolerance.
+    for key in ["p95_ms", "p99_ms"] {
+        if !(target * 0.988..=target * 1.1).contains(&doc[key].as_f64()?) {
+            return None;
+        }
+    }
+    Some(cap)
+}
+
+#[test]
+fn cap_needs_a_flat_measured_cadence() {
+    let mut d=json!({"valid":true,"frames":1800,"avg_fps":29.97,"duration_s":60.0,"p50_ms":33.33,"p95_ms":33.4,"p99_ms":33.5,"delta_p95_ms":0.07});
+    assert_eq!(suspected_cap(&d), Some(30));
+    for (field,v) in [("avg_fps",json!(31)),("p99_ms",json!(38)),("p95_ms",json!(37.0)),("p99_ms",Value::Null),("frames",json!(119)),("duration_s",json!(2)),("valid",json!(false)),("is_warmup_run",json!(true))] {
+        let mut varied=d.clone(); varied[field]=v; assert_eq!(suspected_cap(&varied),None);
+    }
+    d["avg_fps"]=json!(144);
+    for f in ["p50_ms","p95_ms","p99_ms"]{d[f]=json!(6.945);}
+    d["delta_p95_ms"]=json!(0.01);
+    assert_eq!(suspected_cap(&d),Some(144));
+}
+
+#[test]
+fn cap_detects_both_reported_30_fps_runs_and_rejects_a_broader_tail() {
+    // Measured aggregates from #205, with a synthetic duration and frame count.
+    for (fps, p95, p99, delta) in [(29.99, 34.15, 34.59, 1.72), (30.0, 34.97, 36.09, 3.54)] {
+        let mut d = json!({"valid":true,"frames":1800,"avg_fps":fps,"duration_s":60.0,
+                           "p95_ms":p95,"p99_ms":p99,"delta_p95_ms":delta});
+        assert_eq!(suspected_cap(&d), Some(30));
+        for (factor, expected) in [(1.10, Some(30)), (1.101, None), (1.17, None)] {
+            d["p99_ms"] = json!(1000. / 30. * factor);
+            assert_eq!(suspected_cap(&d), expected);
+        }
+    }
+}
+
 /// `flown_m` of a run document from its members (see [`RunReport::flown_m`]).
 pub fn flown_m(speed_kmh: f64, route_time_s: f64, duration_s: f64, length_m: f64) -> f64 {
     round((speed_kmh / 3.6 * route_time_s.min(duration_s)).min(length_m).max(0.0), 1)
@@ -863,6 +931,17 @@ pub fn measurement_json(platform: Platform) -> Value {
 /// Plain-language definitions of every derived number (part of each run
 /// document, so a result can be interpreted without this source code).
 pub fn definitions_json(platform: Platform) -> Value {
+    definitions_for(platform, false)
+}
+
+pub(crate) const PORTWATCH_RT_RULE: &str = ", directional and local RT shadows Ultra on Series X or Low on Series S";
+
+pub(crate) fn definitions_for(platform: Platform, portwatch: bool) -> Value {
+    let rules = if portwatch {
+        format!("output and render sizes, base profile{PORTWATCH_RT_RULE}, motion blur off, frame generation measured off or explicitly unverified")
+    } else {
+        "output size, base profile, motion blur off, frame generation measured off".to_owned()
+    };
     let mut d = json!({
         "native_engine_fps": "Engine frames per second measured inside the title: one QPC sample per engine frame at camManager::CommitRenderedFrame. Frames inserted after the engine (driver, upscaler or port frame generation) are not counted. Same value as avg_fps.",
         "percentiles": "p50/p95/p99/p99_9_ms: nearest-rank percentile sorted[round((n-1)*p)] of the frame times sorted ascending; round() rounds halves away from zero.",
@@ -890,7 +969,7 @@ pub fn definitions_json(platform: Platform) -> Value {
         "upscalers": "Upscaler runtimes loaded inside the title's own process, probed strictly by fixed known DLL names (DLSS/Streamline, FSR, XeSS) via GetModuleHandleW with no module enumeration and no foreign process access. A loaded runtime is not proof of use: titles and ports load some of them without using them (#99); the port's settings say which upscaler is in use. Shown next to the settings seal; null when not probed.",
         "snapshots": "Non-invasive post-run verification PNG snapshots captured after the measured window closes (never inside the measured frames and without hooking DXGI/D3D12) at fixed route poses, with SHA-256 hashes verified by VIrage-App verify. null when not recorded.",
         "frame_generation": format!("Present_Start events (IDs 42/55) of the Microsoft-Windows-DXGI ETW provider for this process only, counted in the measured QPC window on the busiest swap chain, divided by the title frames of the window (CSV rows). ratio >= {} = generated pictures (fg_detected), multiplier_est = round(ratio). No hook, no DXGI object of the title is touched. Needs a member of 'Performance Log Users' or an administrator; otherwise status = unavailable.", framegen::FG_RATIO_THRESHOLD),
-        "settings": "The title's settings, only read (never written), at the start and at the end of the measurement: the 117 members of the reflected graphics/advanced/video structures of the settings manager's current block, its base profile (Series S / Series X), the applied output size and scaling mode and the final render size. fingerprint = SHA-256 of 'benchflight.settings.v1\\n' + the canonical JSON of the base profile and every member except display calibration (HDR brightness, black level, gamma) and the adapter/monitor choice. seal: VALIDATED \u{b7} <PRESET> when the run meets config.preset (output size, base profile, motion blur off, frame generation measured off, a valid prewarm run with the same fingerprint, settings applied and unchanged during the run, a valid run); CUSTOM (NON-COMPLIANT: <reasons>) when it does not; CUSTOM / UNRANKED without a preset; NOT RATED (prewarm run) for the prewarm run.",
+        "settings": format!("The title's settings, only read (never written), at the start and at the end of the measurement: the 117 members of the reflected graphics/advanced/video structures of the settings manager's current block, its base profile (Series S / Series X), the applied output size and scaling mode and the final render size. fingerprint = SHA-256 of 'benchflight.settings.v1\\n' + the canonical JSON of the base profile and every member except display calibration (HDR brightness, black level, gamma) and the adapter/monitor choice. seal: VALIDATED \u{b7} <PRESET> when the run meets config.preset ({rules}, a valid prewarm run with the same fingerprint, settings applied and unchanged during the run, a valid run); CUSTOM (NON-COMPLIANT: <reasons>) when it does not; CUSTOM / UNRANKED without a preset; NOT RATED (prewarm run) for the prewarm run."),
         "background": background_definition(background::COLUMNS.len()),
     });
     for (key, text) in platform.definitions() {
@@ -1106,7 +1185,7 @@ impl RunReport {
             },
             "upscalers": self.upscalers.as_ref().map_or(Value::Null, UpscalerRecord::to_json),
             "snapshots": self.snapshots.as_ref().map_or(Value::Null, SnapshotsRecord::to_json),
-            "definitions": definitions_json(self.platform),
+            "definitions": definitions_for(self.platform, config.preset.is_portwatch()),
             "notes": self.notes,
             "integrity": {
                 "mod_sha256": self.integrity.mod_sha256,
@@ -1118,6 +1197,10 @@ impl RunReport {
         });
         // Free text (notes, reasons) may quote a path: no account name.
         crate::privacy::redact_json(&mut doc);
+        doc["native_mode"]=json!(self.native_mode);
+        doc["gpu_sensors"]=self.telemetry.gpu.to_json();
+        doc["nvidia_shader_heap_bytes"]=json!(self.nvidia_shader_heap_bytes);
+        doc["suspected_fps_cap"] = json!(suspected_cap(&doc));
         let hash = report_sha256(&doc);
         doc["integrity"]["report_sha256"] = json!(hash);
         doc
@@ -1279,6 +1362,17 @@ impl RunReport {
                 sn.status,
                 sn.items.len()
             );
+            for picture in &sn.items {
+                if let Ok(end) = &self.settings.end && end.output != [picture.width, picture.height] {
+                    t += &format!(
+                        "{} captures a {}x{} window, game output {}x{}\n",
+                        picture.file, picture.width, picture.height, end.output[0], end.output[1]
+                    );
+                }
+                if picture.send_first {
+                    t += &format!("Send first: {} ({}x{})\n", picture.file, picture.width, picture.height);
+                }
+            }
         }
         match &self.background {
             Some(b) => {
@@ -1380,6 +1474,7 @@ pub fn finish_run(report: &mut RunReport, frames: &[FrameSample], config: &Confi
     // watchdog keeps sampling until it fires) are not of the measurement.
     let end_s = frames.last().map_or(0.0, |f| f.elapsed_ms / 1000.0);
     let before = report.telemetry.samples.len();
+    report.telemetry.gpu.samples.retain(|(t,_)|*t<=end_s);
     report.telemetry.samples.retain(|s| s.t_s <= end_s + TELEMETRY_INTERVAL_S);
     let late_memory = before - report.telemetry.samples.len();
     let late_background = report.background.as_mut().map_or(0, |b| {
@@ -1807,7 +1902,20 @@ pub fn validate_run(doc: &Value) -> Result<(), Vec<String>> {
         }
         Some(_) => errs.push("`collectors` must be null or an array".into()),
     }
-    // Absent in documents written before it was recorded.
+    // Older builds omitted the advisory or wrote null for a less steady cap.
+    // Always check a reported numeric cap against the measured statistics.
+    if let Some(cap) = doc.get("suspected_fps_cap").filter(|v| !v.is_null())
+        && *cap != json!(suspected_cap(doc))
+    {
+        errs.push("suspected_fps_cap disagrees with the frame statistics".into());
+    }
+    if !crate::gpu::valid(&doc["gpu_sensors"]){errs.push("invalid GPU readings or summary".into());}
+    if let Some(bytes)=doc.get("nvidia_shader_heap_bytes") && !bytes.is_null() && bytes.as_u64().and_then(|v|u32::try_from(v).ok()).is_none() {
+        errs.push("invalid nvidia_shader_heap_bytes".into());
+    }
+    if let Some(mode)=doc.get("native_mode") && !mode.is_null() && !matches!(mode.as_str(),Some("native_hustler"|"native_clancy"|"native_local")) {
+        errs.push("unknown native mode".into());
+    }
     match doc.get("story_intro") {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if StoryIntro::from_key(s).is_some() => {}
@@ -2012,6 +2120,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_telemetry() -> Telemetry {
         Telemetry {
+            gpu: Default::default(),
             source: "dxgi+psapi".into(),
             adapter: "Test GPU".into(),
             vram_budget_mb: Some(7800.0),
@@ -2315,6 +2424,31 @@ pub(crate) mod tests {
             canonical_json(&v),
             r#"{"A":true,"a":{"c":null,"z":[{"x":"é\"","y":2}]},"b":1}"#
         );
+    }
+
+    #[test]
+    fn fast_frames_with_periodic_stalls_are_not_a_60_fps_lock() {
+        // 99 frames at 61 fps, then a 40 ms frame, repeated six times.
+        let doc = sample_report(1, 61., true).to_json(&Config::default());
+        assert!((doc["avg_fps"].as_f64().unwrap() - 60.).abs() <= 0.18);
+        assert_eq!(suspected_cap(&doc), None);
+    }
+
+    #[test]
+    fn old_null_cap_keeps_its_summary_while_display_can_detect_the_limit() {
+        let mut doc = sample_report(1, 60.0, true).to_json(&Config::default());
+        for (field, value) in [("frames",json!(1800)),("avg_fps",json!(30.)),("native_engine_fps",json!(30.)),("duration_s",json!(60.)),
+            ("p95_ms",json!(34.97)),("p99_ms",json!(36.09)),("suspected_fps_cap",Value::Null)] {
+            doc[field] = value;
+        }
+        let summary = |d: &Value| crate::series::series_summary(&[("run01.json".into(), d.clone())],1,vec![]);
+        assert_eq!(suspected_cap(&doc),Some(30));
+        assert!(validate_run(&doc).is_ok(), "{:?}", validate_run(&doc));
+        assert!(summary(&doc).get("suspected_fps_caps").is_none());
+        doc["suspected_fps_cap"] = json!(60);
+        assert!(validate_run(&doc).unwrap_err().iter().any(|e|e.contains("suspected_fps_cap")));
+        doc["suspected_fps_cap"] = json!(30);
+        assert_eq!(summary(&doc)["suspected_fps_caps"],json!([30]));
     }
 
     #[test]
@@ -2716,6 +2850,7 @@ pub(crate) mod tests {
                 sha256: "a".repeat(64),
                 width: 640,
                 height: 360,
+                ..SnapshotEntry::default()
             }],
         });
         let doc = rep.to_json(&c);

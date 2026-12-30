@@ -29,7 +29,7 @@ directory under `runs/`.
 | `virage/` | The VIrage DLL's series: per pass (`pass_NN_<name>/` when the track has several), the [run document](#two-levels-of-results) `run_01.json`, its frame times `run_01.csv`, `report.html`, and `series_summary.json`; also the DLL's log `VIrage.log` |
 | `diagnostics.etl` | Windows Performance Recorder trace when the run uses `--wpr` |
 | `metrics/*.jsonl` | Raw [external collector](collectors.md) samples |
-| `load.jsonl` | Background CPU/GPU usage (numbers only, no process names) |
+| `load.jsonl` | Background CPU/GPU usage (numbers only, no process names); `game_pids`: the game's processes, left out of it |
 | `victory.log` | The port's log |
 | `virage/VIrage.log` | The VIrage DLL's log, next to its series |
 | `virage-loaded.txt` | Written by `virage.dll` as soon as it is in the game, and how it got there |
@@ -52,7 +52,7 @@ A run's status is `complete` only when every pass is. A failed run keeps the
 results of the passes that finished before the failure. Compare runs only when
 their `track.sha256` matches.
 
-Compare `complete` runs with the same scene, settings and equivalent initial state. `contaminated` indicates excessive background load. Use `failed` and `cancelled` reports for diagnostics. Filter per-sample data using each pass's half-open QPC interval
+Compare `complete` runs with the same scene, settings and equivalent initial state. `contaminated` indicates excessive background load, or too few load samples to tell: `passes[].load_samples` counts the `usable` samples of the pass and the `unclear` ones, which were above the limits while a process the port had just started still counted in them. A pass with more unclear than usable samples is `contaminated`, and `reason` says so. Use `failed` and `cancelled` reports for diagnostics. Filter per-sample data using each pass's half-open QPC interval
 `[capture_start_qpc_ns, capture_end_qpc_ns)` in `run.json` `passes`.
 
 Exclude runs with `diagnostic: true` from performance comparisons.
@@ -81,3 +81,51 @@ them exactly.
 When a run fails, `failure.code` and the process exit code say why
 ([Failure codes](failures.md)); then look up its `reason` in
 [Troubleshooting](troubleshooting.md).
+
+## Possible FPS limit (#144)
+
+At least five measured seconds and 120 engine frames are required. The mean must be
+within 0.3% of a common cap. P95 and P99 can exceed the target frame time
+by up to 10%. They must not be more than 1.2% faster than the target.
+Otherwise, occasional stalls can pull a faster run down to the cap on average.
+Consecutive frames may vary even under a real limiter.
+These thresholds caught both 30 FPS examples reported in #205. Other caps,
+driver limits and VSync still need confirmation on real runs.
+The optional `suspected_fps_cap` field is in FPS. A flat engine cadence can also occur
+without a limiter. Check VSync and the port and driver before interpreting a gap.
+The report withholds performance verdicts when either side appears capped.
+Older run files are evaluated at display time without changing them.
+
+## Optional GPU readings (#201)
+
+The Windows sampler queries [NVIDIA NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)
+on its background thread during the measurement, once per elapsed second with no
+backfill. It requires a unique name match to the selected DXGI adapter. **GPU sensors
+and power limits** in the HTML lists means and peaks per measured run. Power is for
+the board in watts, clocks are in MHz, temperature is in °C, and time is seconds
+from measurement start. Averages use available samples only. Limits are read once.
+All fields can be unavailable. Nothing changes the power limit.
+Set VIRAGE_GPU_SENSORS=0 in the launching environment for an overhead control.
+Compare repeated, alternating enabled and disabled runs on the same port before release.
+
+AMD [ADLX metrics](https://gpuopen.com/manuals/adlx/adlx-sdk-references/adlx-interfaces/performance-monitoring/iadlxgpumetrics/)
+and Intel [IGCL telemetry](https://github.com/intel/drivers.gpu.control-library/tree/master/Samples/Telemetry_Samples)
+are candidates for separate backends. Both currently show unavailable. The change
+adds optional fields to run.v1, so old files continue to work. Idea credit to Meridian.
+
+## Share one verified series (#203)
+
+In Results choose one series or open its detail view and select Export ZIP.
+From the command line use VIrage-App export-zip with a single series folder.
+For a multi-pass track select one pass folder. Omit --out for a preview.
+With --out a new file is required. Add --screenshots to include the verified PNGs.
+
+The app checks the source, stages only run JSON, matching CSV, the recorded flight
+file when present, the summary and optional referenced images. It strips labels, free-form notes, host executable names and account or PC fields, replaces series IDs and absolute paths without querying the local user, rebuilds checksums,
+the prewarm link, summary and HTML, then checks the archive again. The copy
+has different hashes from the original. It does not certify the identity of
+the sender. Review custom port manifests, route names and screenshot pixels before sending. The app cannot detect arbitrary personal text in these.
+No old HTML, logs, saves, memory dumps or game executables are copied.
+A failed check stops the export. Clear identifiers in private labels at source
+when necessary. Verification accepts a flat ZIP with at most 512 entries and
+512 MiB of expanded data. Use VIrage-App verify with its file name.

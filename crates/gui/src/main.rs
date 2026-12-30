@@ -30,10 +30,14 @@ mod gui_theme;
 mod installer;
 mod orchestrator;
 mod results;
+mod share;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use serde_json::Value;
+#[cfg(any(windows, test))]
+use serde_json::json;
 use virage_model::config::Config;
 use virage_model::folder;
 use virage_model::html;
@@ -41,9 +45,6 @@ use virage_model::html;
 use virage_model::report::round;
 use virage_model::report::utc_iso8601;
 use virage_model::verify::{self, RunInputs};
-use serde_json::Value;
-#[cfg(any(windows, test))]
-use serde_json::json;
 
 const USAGE: &str = "\
 VIrage-App [gui | --gui]
@@ -66,6 +67,13 @@ VIrage-App resolve-track <track.toml> [--json]
     Resolves a VIrage track (includes, overrides, passes) and prints its passes
     and track_sha256 as JSON (schema virage.resolved_track v1). Exit code 2 when
     the track is invalid; the message names the mistake.
+
+VIrage-App export-zip <series> [--screenshots] [--out <new.zip>]
+    Preview the verified file list and archive size. Supply --out to save.
+    Verify a shared archive directly with VIrage-App verify <file.zip>.
+
+VIrage-App check-heap <program.exe>
+    Read the NVIDIA shader heap for a program. Null means unavailable.
 
 VIrage-App check-ini <VIrage.ini>
     Prints every setting as VIrage reads the file (defaults filled in) and
@@ -158,7 +166,9 @@ enum Command {
     Gui,
     Verify(VerifyArgs),
     Report(ReportArgs),
+    Share(PathBuf, bool, Option<PathBuf>),
     CheckIni(PathBuf),
+    CheckHeap(PathBuf),
     ResolveTrack(PathBuf),
     CheckIdle(CheckIdleArgs),
     Help,
@@ -167,7 +177,11 @@ enum Command {
 fn parse_args(args: &[String]) -> Result<Command, UsageError> {
     let err = |m: &str| Err(UsageError(m.to_owned()));
     let Some((cmd, rest)) = args.split_first() else {
-        return Ok(if cfg!(windows) { Command::Gui } else { Command::Help });
+        return Ok(if cfg!(windows) {
+            Command::Gui
+        } else {
+            Command::Help
+        });
     };
     match cmd.as_str() {
         "gui" | "--gui" => match rest {
@@ -181,18 +195,27 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
             while let Some(x) = it.next() {
                 match x.as_str() {
                     "--official" => {
-                        let Some(h) = it.next().filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+                        let Some(h) = it
+                            .next()
+                            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        else {
                             return err("--official needs a SHA-256 (64 hex digits)");
                         };
                         a.official.push(h.to_ascii_lowercase());
                     }
                     "--restore-tolerance" => {
-                        let Some(t) = it.next().and_then(|t| t.parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0) else {
+                        let Some(t) = it
+                            .next()
+                            .and_then(|t| t.parse::<f64>().ok())
+                            .filter(|t| t.is_finite() && *t >= 0.0)
+                        else {
                             return err("--restore-tolerance needs a distance in metres");
                         };
                         a.restore_tolerance_m = Some(t);
                     }
-                    o if o.starts_with("--") => return Err(UsageError(format!("unknown option {o}"))),
+                    o if o.starts_with("--") => {
+                        return Err(UsageError(format!("unknown option {o}")));
+                    }
                     p => a.paths.push(PathBuf::from(p)),
                 }
             }
@@ -200,6 +223,20 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
                 return err("verify needs a run document or a series folder");
             }
             Ok(Command::Verify(a))
+        }
+        "export-zip" => {
+            let Some((folder,options))=rest.split_first() else{return err("Choose a series folder");};
+            let mut out=None;
+            let mut shots=false;
+            let mut args=options.iter();
+            while let Some(arg)=args.next(){
+                match arg.as_str(){
+                    "--screenshots"=>shots=true,
+                    "--out" if out.is_none()=>{let Some(file)=args.next() else{return err("Missing output ZIP path")};out=Some(PathBuf::from(file));}
+                    _=>return err("Use --screenshots or --out <new.zip>"),
+                }
+            }
+            Ok(Command::Share(PathBuf::from(folder),shots,out))
         }
         "report" => {
             let mut a = ReportArgs::default();
@@ -212,7 +249,9 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
                         };
                         a.out = Some(PathBuf::from(o));
                     }
-                    o if o.starts_with("--") => return Err(UsageError(format!("unknown option {o}"))),
+                    o if o.starts_with("--") => {
+                        return Err(UsageError(format!("unknown option {o}")));
+                    }
                     p => a.folders.push(PathBuf::from(p)),
                 }
             }
@@ -222,8 +261,14 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
             Ok(Command::Report(a))
         }
         "resolve-track" => match rest {
-            [file] | [file, _] if rest.get(1).is_none_or(|f| f == "--json") => Ok(Command::ResolveTrack(PathBuf::from(file))),
+            [file] | [file, _] if rest.get(1).is_none_or(|f| f == "--json") => {
+                Ok(Command::ResolveTrack(PathBuf::from(file)))
+            }
             _ => err("resolve-track needs exactly one track .toml (and optionally --json)"),
+        },
+        "check-heap" => match rest {
+            [file] => Ok(Command::CheckHeap(PathBuf::from(file))),
+            _ => err("check-heap needs exactly one executable path"),
         },
         "check-ini" => match rest {
             [file] => Ok(Command::CheckIni(PathBuf::from(file))),
@@ -236,43 +281,71 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
             while let Some(x) = it.next() {
                 match x.as_str() {
                     "--timeout" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                        else {
                             return err("--timeout needs a non-negative number of seconds");
                         };
                         a.timeout_s = v;
                     }
                     "--interval-ms" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<u64>().ok()).filter(|v| (100..=60_000).contains(v)) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .filter(|v| (100..=60_000).contains(v))
+                        else {
                             return err("--interval-ms needs an integer from 100 to 60000");
                         };
                         a.interval_ms = v;
                     }
                     "--consecutive" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<u32>().ok()).filter(|v| (1..=60).contains(v)) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .filter(|v| (1..=60).contains(v))
+                        else {
                             return err("--consecutive needs an integer from 1 to 60");
                         };
                         explicit_consecutive = Some(v);
                     }
                     "--max-cpu" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+                        else {
                             return err("--max-cpu needs a percentage from 0 to 100");
                         };
                         a.max_cpu_pct = v;
                     }
                     "--max-gpu" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+                        else {
                             return err("--max-gpu needs a percentage from 0 to 100");
                         };
                         a.max_gpu_pct = v;
                     }
                     "--max-vram-mib" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                        else {
                             return err("--max-vram-mib needs a non-negative number of MiB");
                         };
                         a.max_vram_mib = Some(v);
                     }
                     "--min-ram-mib" => {
-                        let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) else {
+                        let Some(v) = it
+                            .next()
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                        else {
                             return err("--min-ram-mib needs a non-negative number of MiB");
                         };
                         a.min_ram_mib = v;
@@ -290,7 +363,9 @@ fn parse_args(args: &[String]) -> Result<Command, UsageError> {
                         a.game_pids.push(pid);
                     }
                     "--stream" => a.stream = true,
-                    o if o.starts_with("--") => return Err(UsageError(format!("unknown option {o}"))),
+                    o if o.starts_with("--") => {
+                        return Err(UsageError(format!("unknown option {o}")));
+                    }
                     other => return Err(UsageError(format!("unexpected argument {other}"))),
                 }
             }
@@ -519,7 +594,11 @@ fn run_check_idle(a: &CheckIdleArgs) -> Result<bool, CliError> {
         let reading: IdleReading = sampler.sample().map_err(CliError::Runtime)?.into();
         samples_taken = samples_taken.saturating_add(1);
         let (idle, mut reasons) = evaluate_idle(&reading, a);
-        consecutive_idle = if idle { consecutive_idle.saturating_add(1) } else { 0 };
+        consecutive_idle = if idle {
+            consecutive_idle.saturating_add(1)
+        } else {
+            0
+        };
         if consecutive_idle >= a.consecutive {
             let doc = idle_result_json(
                 a,
@@ -539,7 +618,10 @@ fn run_check_idle(a: &CheckIdleArgs) -> Result<bool, CliError> {
         }
         if started.elapsed().as_secs_f64() >= a.timeout_s {
             if reasons.is_empty() {
-                reasons.push(format!("consecutive_idle={consecutive_idle}/{}", a.consecutive));
+                reasons.push(format!(
+                    "consecutive_idle={consecutive_idle}/{}",
+                    a.consecutive
+                ));
             }
             let doc = idle_result_json(
                 a,
@@ -562,16 +644,19 @@ fn run_check_idle(a: &CheckIdleArgs) -> Result<bool, CliError> {
 
 #[cfg(not(windows))]
 fn run_check_idle(_a: &CheckIdleArgs) -> Result<bool, CliError> {
-    Err(CliError::Runtime("check-idle is only supported on Windows".to_owned()))
+    Err(CliError::Runtime(
+        "check-idle is only supported on Windows".to_owned(),
+    ))
 }
 
 /// The last part of a path as shown; `.` and `..` are resolved first, so
 /// a folder given as `.` is named by its own name.
 pub(crate) fn name_of(p: &Path) -> String {
     let full = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    full.file_name()
-        .or_else(|| p.file_name())
-        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+    full.file_name().or_else(|| p.file_name()).map_or_else(
+        || p.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 /// Checks one run document with the CSV of the same name and the route
@@ -582,13 +667,19 @@ fn verify_run_file(path: &Path, a: &VerifyArgs) -> verify::Verification {
         Ok(j) => j,
         Err(e) => {
             let mut v = verify::Verification::default();
-            v.add("readable", false, format!("cannot read {}: {e}", path.display()));
+            v.add(
+                "readable",
+                false,
+                format!("cannot read {}: {e}", path.display()),
+            );
             return v;
         }
     };
     let csv = std::fs::read(path.with_extension("csv")).ok();
     let dir = path.parent().unwrap_or(Path::new("."));
-    let route = serde_json::from_str::<Value>(&json).ok().and_then(|doc| folder::route_file_of(dir, &doc));
+    let route = serde_json::from_str::<Value>(&json)
+        .ok()
+        .and_then(|doc| folder::route_file_of(dir, &doc));
     verify::verify_run(&RunInputs {
         json: &json,
         csv: csv.as_deref(),
@@ -606,7 +697,10 @@ fn verify_run_file(path: &Path, a: &VerifyArgs) -> verify::Verification {
 pub(crate) fn verify_folder(dir: &Path, a: &VerifyArgs) -> Result<(String, bool), UsageError> {
     let (docs, problems) = folder::run_documents(dir);
     if docs.is_empty() && problems.is_empty() {
-        return Err(UsageError(format!("no run documents (prewarm.json, run_NN.json) in {}", dir.display())));
+        return Err(UsageError(format!(
+            "no run documents (prewarm.json, run_NN.json) in {}",
+            dir.display()
+        )));
     }
     let mut text = String::new();
     let mut ok = problems.is_empty();
@@ -630,11 +724,51 @@ pub(crate) fn verify_folder(dir: &Path, a: &VerifyArgs) -> Result<(String, bool)
     Ok((text, ok))
 }
 
+/// A launcher can supply a parent folder for a track. Verify each pass
+/// separately, keeping diagnostics for the others if one is incomplete.
+fn verify_track_or_series(dir: &Path, a: &VerifyArgs) -> Result<(String, bool), UsageError> {
+    let mut passes = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| UsageError(e.to_string()))? {
+        let entry = entry.map_err(|e| UsageError(e.to_string()))?;
+        let path = entry.path();
+        if folder::run_number(&name_of(&path)).is_some() || name_of(&path) == "series_summary.json" {
+            return verify_folder(dir, a);
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && name_of(&path).starts_with("pass_")
+        {
+            passes.push(path);
+        }
+    }
+    if passes.is_empty() {
+        return verify_folder(dir, a);
+    }
+    passes.sort();
+    let mut log = String::new();
+    let mut passed = true;
+    for pass in passes {
+        log += &format!("### {}\n", name_of(&pass));
+        match verify_folder(&pass, a) {
+            Ok((text, ok)) => {
+                log += &text;
+                passed &= ok;
+            }
+            Err(e) => {
+                log += &format!("[FAIL] {}\n", e.0);
+                passed = false;
+            }
+        }
+    }
+    Ok((log, passed))
+}
+
 fn verify_paths(a: &VerifyArgs) -> Result<(String, bool), UsageError> {
     let (mut text, mut ok) = (String::new(), true);
     for p in &a.paths {
         let (t, passed) = if p.is_dir() {
-            verify_folder(p, a)?
+            verify_track_or_series(p, a)?
+        } else if share::is_zip(p) {
+            share::verify_zip(p,a).map_err(|e|UsageError(e.to_string()))?
         } else if name_of(p) == "series_summary.json" {
             verify_folder(p.parent().unwrap_or(Path::new(".")), a)?
         } else {
@@ -651,7 +785,11 @@ fn verify_paths(a: &VerifyArgs) -> Result<(String, bool), UsageError> {
         text += &format!("#### {}\n{t}", p.display());
         ok &= passed;
     }
-    text += if ok { "ALL PASSED\n" } else { "SOME CHECKS FAILED\n" };
+    text += if ok {
+        "ALL PASSED\n"
+    } else {
+        "SOME CHECKS FAILED\n"
+    };
     Ok((text, ok))
 }
 
@@ -674,7 +812,10 @@ fn side_names(folders: &[PathBuf]) -> Vec<String> {
 /// The report page over the series folders, how many runs passed the
 /// verifier of how many, and how many series problems the folders have
 /// (each is named on the page and on stderr).
-pub(crate) fn build_report(a: &ReportArgs, generated_utc: &str) -> Result<(String, usize, usize, usize), UsageError> {
+pub(crate) fn build_report(
+    a: &ReportArgs,
+    generated_utc: &str,
+) -> Result<(String, usize, usize, usize), UsageError> {
     let mut runs = Vec::new();
     let mut sides = Vec::new();
     for (dir, side) in a.folders.iter().zip(side_names(&a.folders)) {
@@ -686,12 +827,21 @@ pub(crate) fn build_report(a: &ReportArgs, generated_utc: &str) -> Result<(Strin
         for p in &problems {
             eprintln!("{}: {p}", dir.display());
         }
-        sides.push(html::SideCheck { group: side.clone(), problems });
+        sides.push(html::SideCheck {
+            group: side.clone(),
+            problems,
+        });
         for (file, doc) in &docs {
-            let json = std::fs::read_to_string(dir.join(file)).map_err(|e| UsageError(format!("cannot read {file}: {e}")))?;
+            let json = std::fs::read_to_string(dir.join(file))
+                .map_err(|e| UsageError(format!("cannot read {file}: {e}")))?;
             let csv = std::fs::read(dir.join(file).with_extension("csv")).ok();
             let route = folder::route_file_of(dir, doc);
-            let files = html::RunFiles { file, json: &json, csv: csv.as_deref(), route: route.as_deref() };
+            let files = html::RunFiles {
+                file,
+                json: &json,
+                csv: csv.as_deref(),
+                route: route.as_deref(),
+            };
             let mut run = html::report_run_in_dir(&side, &files, Some(dir)).map_err(UsageError)?;
             run.attach_collectors_from_dir(dir);
             runs.push(run);
@@ -704,7 +854,11 @@ pub(crate) fn build_report(a: &ReportArgs, generated_utc: &str) -> Result<(Strin
 }
 
 pub(crate) fn now_utc() -> String {
-    utc_iso8601(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    utc_iso8601(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
 }
 
 #[cfg(windows)]
@@ -714,7 +868,9 @@ fn launch_gui() -> Result<bool, CliError> {
 
 #[cfg(not(windows))]
 fn launch_gui() -> Result<bool, CliError> {
-    Err(CliError::Runtime("the graphical runner is only supported on Windows".to_owned()))
+    Err(CliError::Runtime(
+        "the graphical runner is only supported on Windows".to_owned(),
+    ))
 }
 
 fn run(args: &[String]) -> Result<bool, CliError> {
@@ -729,8 +885,20 @@ fn run(args: &[String]) -> Result<bool, CliError> {
             print!("{text}");
             Ok(ok)
         }
+        Command::Share(path,images,out)=>{
+            let preview=share::prepare(&path,images).map_err(|e|CliError::Runtime(e.to_string()))?;
+            for (file,size) in &preview.files {println!("{file}   {size} bytes");}
+            println!("Verified ZIP · {} files · {} bytes",preview.files.len(),preview.bytes);
+            if let Some(out)=out {preview.save(&out).map_err(|e|CliError::Runtime(e.to_string()))?;}
+            Ok(true)
+        }
+        Command::CheckHeap(path) => {
+            println!("{}", serde_json::json!({"nvidia_shader_heap_bytes":crate::orchestrator::heap_bytes(&path)}));
+            Ok(true)
+        }
         Command::CheckIni(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|e| UsageError(format!("cannot read {}: {e}", path.display())))?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| UsageError(format!("cannot read {}: {e}", path.display())))?;
             let (ini, warnings) = check_ini(&text);
             for w in &warnings {
                 eprintln!("warning: {w}");
@@ -748,14 +916,23 @@ fn run(args: &[String]) -> Result<bool, CliError> {
         }
         Command::Report(a) => {
             let (page, passed, total, problems) = build_report(&a, &now_utc())?;
-            let out = a.out.clone().unwrap_or_else(|| PathBuf::from("report.html"));
-            std::fs::write(&out, page).map_err(|e| UsageError(format!("cannot write {}: {e}", out.display())))?;
+            let out = a
+                .out
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("report.html"));
+            std::fs::write(&out, page)
+                .map_err(|e| UsageError(format!("cannot write {}: {e}", out.display())))?;
             let series = if problems == 0 {
                 "every folder is one intact series".to_owned()
             } else {
-                format!("{problems} series problem(s), named above and on the page, which says NOT verified")
+                format!(
+                    "{problems} series problem(s), named above and on the page, which says NOT verified"
+                )
             };
-            println!("{} written: {passed} of {total} run(s) pass the verifier; {series}", out.display());
+            println!(
+                "{} written: {passed} of {total} run(s) pass the verifier; {series}",
+                out.display()
+            );
             Ok(true)
         }
     }
@@ -818,8 +995,15 @@ pub(crate) mod tests {
             while route_t < route.duration_s {
                 t += dt;
                 route_t += dt / 1000.0;
-                let pos = spline.sample_pos((speed * route_t.min(route.duration_s)).min(spline.total_len()));
-                frames.push(FrameSample { elapsed_ms: t, dt_ms: dt, pos, sys_pause: 0, live: true });
+                let pos = spline
+                    .sample_pos((speed * route_t.min(route.duration_s)).min(spline.total_len()));
+                frames.push(FrameSample {
+                    elapsed_ms: t,
+                    dt_ms: dt,
+                    pos,
+                    sys_pause: 0,
+                    live: true,
+                });
             }
             let mut r = RunReport {
                 run_index: index,
@@ -831,7 +1015,10 @@ pub(crate) mod tests {
                     sha256: sha256_hex(text.as_bytes()),
                     time_of_day: c.time_of_day.resolve(route.time_of_day),
                     weather: c.weather.resolve(route.weather.clone()),
-                    disable_dof: c.disable_dof.resolve(Some(route.disable_dof)).unwrap_or(false),
+                    disable_dof: c
+                        .disable_dof
+                        .resolve(Some(route.disable_dof))
+                        .unwrap_or(false),
                     ..RouteInfo::of_route(&route, spline.total_len())
                 },
                 valid: true,
@@ -845,11 +1032,19 @@ pub(crate) mod tests {
             let (csv, doc) = finish_run(&mut r, &frames, &c).unwrap();
             let stem = format!("run_{index:02}");
             std::fs::write(dir.join(format!("{stem}.csv")), csv).unwrap();
-            std::fs::write(dir.join(format!("{stem}.json")), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+            std::fs::write(
+                dir.join(format!("{stem}.json")),
+                serde_json::to_string_pretty(&doc).unwrap(),
+            )
+            .unwrap();
             docs.push((format!("{stem}.json"), doc));
         }
         let sum = series::series_summary(&docs, 2, Vec::new());
-        std::fs::write(dir.join("series_summary.json"), serde_json::to_string_pretty(&sum).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("series_summary.json"),
+            serde_json::to_string_pretty(&sum).unwrap(),
+        )
+        .unwrap();
         docs
     }
 
@@ -865,15 +1060,43 @@ pub(crate) mod tests {
         assert_eq!(parse_args(&s(&["--help"])), Ok(Command::Help));
         let h = "a".repeat(64);
         assert_eq!(
-            parse_args(&s(&["verify", "x", "--official", &h.to_ascii_uppercase(), "--restore-tolerance", "0.5", "y"])),
-            Ok(Command::Verify(VerifyArgs { paths: vec!["x".into(), "y".into()], official: vec![h], restore_tolerance_m: Some(0.5) }))
+            parse_args(&s(&[
+                "verify",
+                "x",
+                "--official",
+                &h.to_ascii_uppercase(),
+                "--restore-tolerance",
+                "0.5",
+                "y"
+            ])),
+            Ok(Command::Verify(VerifyArgs {
+                paths: vec!["x".into(), "y".into()],
+                official: vec![h],
+                restore_tolerance_m: Some(0.5)
+            }))
         );
         assert_eq!(
             parse_args(&s(&["report", "a", "b", "--out", "r.html"])),
-            Ok(Command::Report(ReportArgs { folders: vec!["a".into(), "b".into()], out: Some("r.html".into()) }))
+            Ok(Command::Report(ReportArgs {
+                folders: vec!["a".into(), "b".into()],
+                out: Some("r.html".into())
+            }))
         );
-        assert_eq!(parse_args(&s(&["check-ini", "VIrage.ini"])), Ok(Command::CheckIni("VIrage.ini".into())));
-        for bad in [&["verify"][..], &["verify", "x", "--official", "12"], &["verify", "x", "--restore-tolerance", "-1"], &["verify", "x", "--frobnicate"], &["report"], &["report", "a", "--out"], &["check-ini"], &["check-ini", "a", "b"], &["fly"]] {
+        assert_eq!(
+            parse_args(&s(&["check-ini", "VIrage.ini"])),
+            Ok(Command::CheckIni("VIrage.ini".into()))
+        );
+        for bad in [
+            &["verify"][..],
+            &["verify", "x", "--official", "12"],
+            &["verify", "x", "--restore-tolerance", "-1"],
+            &["verify", "x", "--frobnicate"],
+            &["report"],
+            &["report", "a", "--out"],
+            &["check-ini"],
+            &["check-ini", "a", "b"],
+            &["fly"],
+        ] {
             assert!(parse_args(&s(bad)).is_err(), "{bad:?}");
         }
     }
@@ -882,37 +1105,91 @@ pub(crate) mod tests {
     fn the_shipped_ini_is_read_without_warnings_and_typos_are_named() {
         let (ini, warnings) = check_ini(virage_model::config::SHIPPED_INI);
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(ini.contains("\nhotkey = F6\n") && ini.contains("\npreset = custom\n"), "{ini}");
+        assert!(
+            ini.contains("\nhotkey = F6\n") && ini.contains("\npreset = custom\n"),
+            "{ini}"
+        );
         // What it prints reads back to the same settings.
         let mut w = Vec::new();
-        assert_eq!(Config::parse(&ini, &mut w), Config::parse(virage_model::config::SHIPPED_INI, &mut Vec::new()));
+        assert_eq!(
+            Config::parse(&ini, &mut w),
+            Config::parse(virage_model::config::SHIPPED_INI, &mut Vec::new())
+        );
         assert!(w.is_empty(), "{w:?}");
-        let (ini, warnings) = check_ini("[BenchFlight]\nhotkey = F6\nmeasured_runs = lots\nwheather = am_clear\n");
+        let (ini, warnings) =
+            check_ini("[BenchFlight]\nhotkey = F6\nmeasured_runs = lots\nwheather = am_clear\n");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         // The rejected value leaves the default in place.
-        assert!(ini.contains(&format!("\nmeasured_runs = {}\n", Config::default().measured_runs)), "{ini}");
+        assert!(
+            ini.contains(&format!(
+                "\nmeasured_runs = {}\n",
+                Config::default().measured_runs
+            )),
+            "{ini}"
+        );
+    }
+
+    #[test]
+    fn track_root_verifies_passes_independently() {
+        let root = temp_dir("track_verify");
+        let p = root.join("pass_01_city");
+        std::fs::create_dir(&p).unwrap();
+        write_series(&p, 60.0);
+        let args = VerifyArgs { paths: vec![root.clone()], ..Default::default() };
+        assert!(verify_paths(&args).unwrap().1);
+        std::fs::create_dir(root.join("pass_02_empty")).unwrap();
+        let (log, ok) = verify_paths(&args).unwrap();
+        assert!(!ok && log.contains("pass_01_city") && log.contains("pass_02_empty"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn a_series_folder_verifies_and_an_edit_fails_it() {
         let dir = temp_dir("verify");
         write_series(&dir, 60.0);
-        let a = VerifyArgs { paths: vec![dir.clone()], ..VerifyArgs::default() };
+        let a = VerifyArgs {
+            paths: vec![dir.clone()],
+            ..VerifyArgs::default()
+        };
         let (text, ok) = verify_paths(&a).unwrap();
         assert!(ok, "{text}");
-        assert!(text.contains("== run_01.json\n") && text.contains("== run_02.json\n") && text.contains("== series_summary.json\n"), "{text}");
-        assert!(text.contains("[PASS] route_members") && text.ends_with("ALL PASSED\n"), "{text}");
+        assert!(
+            text.contains("== run_01.json\n")
+                && text.contains("== run_02.json\n")
+                && text.contains("== series_summary.json\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[PASS] route_members") && text.ends_with("ALL PASSED\n"),
+            "{text}"
+        );
         // A single run document, and the summary named directly.
-        let one = VerifyArgs { paths: vec![dir.join("run_02.json"), dir.join("series_summary.json")], ..VerifyArgs::default() };
+        let one = VerifyArgs {
+            paths: vec![dir.join("run_02.json"), dir.join("series_summary.json")],
+            ..VerifyArgs::default()
+        };
         assert!(verify_paths(&one).unwrap().1);
         // An official hash list that does not hold this build fails it.
-        let strict = VerifyArgs { official: vec!["0".repeat(64)], ..VerifyArgs { paths: vec![dir.join("run_01.json")], ..VerifyArgs::default() } };
+        let strict = VerifyArgs {
+            official: vec!["0".repeat(64)],
+            ..VerifyArgs {
+                paths: vec![dir.join("run_01.json")],
+                ..VerifyArgs::default()
+            }
+        };
         assert!(!verify_paths(&strict).unwrap().1);
         // An edited CSV row fails the run and the folder.
         let csv = std::fs::read_to_string(dir.join("run_01.csv")).unwrap();
-        std::fs::write(dir.join("run_01.csv"), csv.replacen(",16.6667,60.00,", ",10.0000,100.00,", 1)).unwrap();
+        std::fs::write(
+            dir.join("run_01.csv"),
+            csv.replacen(",16.6667,60.00,", ",10.0000,100.00,", 1),
+        )
+        .unwrap();
         let (text, ok) = verify_paths(&a).unwrap();
-        assert!(!ok && text.contains("[FAIL] csv_sha256") && text.ends_with("SOME CHECKS FAILED\n"), "{text}");
+        assert!(
+            !ok && text.contains("[FAIL] csv_sha256") && text.ends_with("SOME CHECKS FAILED\n"),
+            "{text}"
+        );
         // Without the CSV a run cannot pass.
         std::fs::remove_file(dir.join("run_01.csv")).unwrap();
         let (text, ok) = verify_paths(&a).unwrap();
@@ -920,12 +1197,25 @@ pub(crate) mod tests {
         // A broken run document is named and fails the folder.
         std::fs::write(dir.join("run_03.json"), "{").unwrap();
         let (text, _) = verify_paths(&a).unwrap();
-        assert!(text.contains("[FAIL] run_03.json in the series folder is not readable JSON"), "{text}");
+        assert!(
+            text.contains("[FAIL] run_03.json in the series folder is not readable JSON"),
+            "{text}"
+        );
         // Nothing to verify: a usage error (exit code 2).
         let empty = temp_dir("verify-empty");
-        assert!(verify_paths(&VerifyArgs { paths: vec![empty.clone()], ..VerifyArgs::default() }).is_err());
+        assert!(
+            verify_paths(&VerifyArgs {
+                paths: vec![empty.clone()],
+                ..VerifyArgs::default()
+            })
+            .is_err()
+        );
         // A file that cannot be read fails, and the other paths are still checked.
-        let (text, ok) = verify_paths(&VerifyArgs { paths: vec![empty.join("run_01.json")], ..VerifyArgs::default() }).unwrap();
+        let (text, ok) = verify_paths(&VerifyArgs {
+            paths: vec![empty.join("run_01.json")],
+            ..VerifyArgs::default()
+        })
+        .unwrap();
         assert!(!ok && text.contains("[FAIL] readable"), "{text}");
         std::fs::remove_dir_all(&empty).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -935,28 +1225,60 @@ pub(crate) mod tests {
     fn a_copied_run_fails_the_folder_and_the_page_names_it() {
         let dir = temp_dir("copied");
         write_series(&dir, 60.0);
-        let a = VerifyArgs { paths: vec![dir.clone()], ..VerifyArgs::default() };
+        let a = VerifyArgs {
+            paths: vec![dir.clone()],
+            ..VerifyArgs::default()
+        };
         let (text, ok) = verify_paths(&a).unwrap();
-        assert!(ok && text.contains("== the run files as one series\n[PASS] file_names"), "{text}");
+        assert!(
+            ok && text.contains("== the run files as one series\n[PASS] file_names"),
+            "{text}"
+        );
         // Audit C01b: a genuine run copied over another one, byte for byte.
         for ext in ["json", "csv"] {
-            std::fs::copy(dir.join(format!("run_02.{ext}")), dir.join(format!("run_01.{ext}"))).unwrap();
+            std::fs::copy(
+                dir.join(format!("run_02.{ext}")),
+                dir.join(format!("run_01.{ext}")),
+            )
+            .unwrap();
         }
         let (text, ok) = verify_paths(&a).unwrap();
         assert!(!ok, "{text}");
-        for f in ["[FAIL] file_names           run_01.json holds run 2", "[FAIL] no_duplicates", "[FAIL] run_numbers"] {
+        for f in [
+            "[FAIL] file_names           run_01.json holds run 2",
+            "[FAIL] no_duplicates",
+            "[FAIL] run_numbers",
+        ] {
             assert!(text.contains(f), "{f}\n{text}");
         }
         // Each copy passes on its own; the page still names the series problem.
-        let (page, passed, total, problems) =
-            build_report(&ReportArgs { folders: vec![dir.clone()], out: None }, "2026-12-13T12:00:00Z").unwrap();
+        let (page, passed, total, problems) = build_report(
+            &ReportArgs {
+                folders: vec![dir.clone()],
+                out: None,
+            },
+            "2026-12-13T12:00:00Z",
+        )
+        .unwrap();
         assert_eq!((passed, total), (2, 2));
         assert!(problems >= 3, "{problems}");
         let open = r#"<script type="application/json" id="bf-data">"#;
         let start = page.find(open).unwrap() + open.len();
-        let data: Value = serde_json::from_str(&page[start..start + page[start..].find("</script>").unwrap()]).unwrap();
-        let named: Vec<&str> = data["groups"][0]["problems"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(named.iter().any(|p| p.starts_with("file_names: run_01.json holds run 2")), "{named:?}");
+        let data: Value =
+            serde_json::from_str(&page[start..start + page[start..].find("</script>").unwrap()])
+                .unwrap();
+        let named: Vec<&str> = data["groups"][0]["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            named
+                .iter()
+                .any(|p| p.starts_with("file_names: run_01.json holds run 2")),
+            "{named:?}"
+        );
         // A folder given as `.` or through `..` is named by its own name.
         assert_eq!(name_of(&dir.join(".")), name_of(&dir));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -969,23 +1291,54 @@ pub(crate) mod tests {
         let (a, b) = (temp_dir("report-a"), temp_dir("report-b"));
         write_series(&a, 60.0);
         write_series(&b, 50.0);
-        let args = ReportArgs { folders: vec![a.clone(), b.clone(), a.clone()], out: None };
+        let args = ReportArgs {
+            folders: vec![a.clone(), b.clone(), a.clone()],
+            out: None,
+        };
         let (page, passed, total, problems) = build_report(&args, "2026-12-13T12:00:00Z").unwrap();
         assert_eq!((passed, total, problems), (6, 6, 0));
         let open = r#"<script type="application/json" id="bf-data">"#;
         let start = page.find(open).unwrap() + open.len();
-        let data: Value = serde_json::from_str(&page[start..start + page[start..].find("</script>").unwrap()]).unwrap();
-        let groups: Vec<&str> = data["groups"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap()).collect();
+        let data: Value =
+            serde_json::from_str(&page[start..start + page[start..].find("</script>").unwrap()])
+                .unwrap();
+        let groups: Vec<&str> = data["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap())
+            .collect();
         let (na, nb) = (name_of(&a), name_of(&b));
         assert_eq!(groups, [na.clone(), nb, format!("{na} (2)")]);
-        assert!(data["runs"].as_array().unwrap().iter().all(|r| r["verified"] == Value::Bool(true)));
+        assert!(
+            data["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["verified"] == Value::Bool(true))
+        );
         for grp in data["groups"].as_array().unwrap() {
-            assert_eq!((&grp["series_checked"], &grp["problems"]), (&Value::Bool(true), &serde_json::json!([])));
+            assert_eq!(
+                (&grp["series_checked"], &grp["problems"]),
+                (&Value::Bool(true), &serde_json::json!([]))
+            );
         }
         // The page names folders, never the machine's paths.
         let temp = std::env::temp_dir();
-        assert!(!page.contains(&*temp.to_string_lossy()), "absolute path in the page");
-        assert!(build_report(&ReportArgs { folders: vec![temp_dir("report-empty")], out: None }, "x").is_err());
+        assert!(
+            !page.contains(&*temp.to_string_lossy()),
+            "absolute path in the page"
+        );
+        assert!(
+            build_report(
+                &ReportArgs {
+                    folders: vec![temp_dir("report-empty")],
+                    out: None
+                },
+                "x"
+            )
+            .is_err()
+        );
         for d in [a, b, temp_dir("report-empty")] {
             std::fs::remove_dir_all(d).unwrap();
         }
@@ -993,18 +1346,33 @@ pub(crate) mod tests {
 
     #[test]
     fn check_idle_arguments_are_parsed_and_mistakes_named() {
-        assert_eq!(parse_args(&s(&["check-idle"])), Ok(Command::CheckIdle(CheckIdleArgs::default())));
+        assert_eq!(
+            parse_args(&s(&["check-idle"])),
+            Ok(Command::CheckIdle(CheckIdleArgs::default()))
+        );
         assert_eq!(
             parse_args(&s(&["check-idle", "--timeout", "0"])),
-            Ok(Command::CheckIdle(CheckIdleArgs { timeout_s: 0.0, consecutive: 1, ..CheckIdleArgs::default() }))
+            Ok(Command::CheckIdle(CheckIdleArgs {
+                timeout_s: 0.0,
+                consecutive: 1,
+                ..CheckIdleArgs::default()
+            }))
         );
         assert_eq!(
             parse_args(&s(&["check-idle", "--timeout", "0", "--consecutive", "3"])),
-            Ok(Command::CheckIdle(CheckIdleArgs { timeout_s: 0.0, consecutive: 3, ..CheckIdleArgs::default() }))
+            Ok(Command::CheckIdle(CheckIdleArgs {
+                timeout_s: 0.0,
+                consecutive: 3,
+                ..CheckIdleArgs::default()
+            }))
         );
         assert_eq!(
             parse_args(&s(&["check-idle", "--consecutive", "3", "--timeout", "0"])),
-            Ok(Command::CheckIdle(CheckIdleArgs { timeout_s: 0.0, consecutive: 3, ..CheckIdleArgs::default() }))
+            Ok(Command::CheckIdle(CheckIdleArgs {
+                timeout_s: 0.0,
+                consecutive: 3,
+                ..CheckIdleArgs::default()
+            }))
         );
         assert_eq!(
             parse_args(&s(&[
@@ -1119,14 +1487,20 @@ pub(crate) mod tests {
             gpu_status: "error: PdhCollectQueryData failed".to_owned(),
             ..base.clone()
         };
-        assert_eq!(evaluate_idle(&gpu_err, &args), (false, vec!["gpu_counter=error".to_owned()]));
+        assert_eq!(
+            evaluate_idle(&gpu_err, &args),
+            (false, vec!["gpu_counter=error".to_owned()])
+        );
 
         let vram_err = IdleReading {
             vram_other_mib: None,
             vram_status: "error: PDH memory counter read failed".to_owned(),
             ..base.clone()
         };
-        let with_vram_limit = CheckIdleArgs { max_vram_mib: Some(2048.0), ..args.clone() };
+        let with_vram_limit = CheckIdleArgs {
+            max_vram_mib: Some(2048.0),
+            ..args.clone()
+        };
         assert_eq!(
             evaluate_idle(&vram_err, &with_vram_limit),
             (false, vec!["vram_counter=error".to_owned()])
@@ -1141,9 +1515,18 @@ pub(crate) mod tests {
         assert_eq!(evaluate_idle(&hybrid, &args), (true, Vec::new()));
         let hybrid_doc = idle_sample_json(&hybrid, true, &[]);
         assert_eq!(hybrid_doc["background_gpu_pct"], json!(1.5));
-        assert_eq!(hybrid_doc["background_gpu_other_adapters_pct"], json!(30.46));
-        assert_eq!(hybrid_doc["render_adapter"], json!("luid_0x00000000_0x000142db"));
-        assert_eq!(idle_sample_json(&base, true, &[])["render_adapter"], Value::Null);
+        assert_eq!(
+            hybrid_doc["background_gpu_other_adapters_pct"],
+            json!(30.46)
+        );
+        assert_eq!(
+            hybrid_doc["render_adapter"],
+            json!("luid_0x00000000_0x000142db")
+        );
+        assert_eq!(
+            idle_sample_json(&base, true, &[])["render_adapter"],
+            Value::Null
+        );
 
         // Windows' own load is reported, never judged on its own.
         let paging = IdleReading {
@@ -1158,7 +1541,10 @@ pub(crate) mod tests {
         assert_eq!(paging_doc["windows_system_cpu_pct"], json!(17.0));
         assert_eq!(paging_doc["windows_memory_compression_cpu_pct"], json!(8.0));
         assert_eq!(paging_doc["windows_dwm_cpu_pct"], json!(4.0));
-        assert_eq!(idle_sample_json(&base, true, &[])["windows_memory_compression_cpu_pct"], Value::Null);
+        assert_eq!(
+            idle_sample_json(&base, true, &[])["windows_memory_compression_cpu_pct"],
+            Value::Null
+        );
 
         // Each threshold produces its numeric-only reason.
         let busy = IdleReading {
@@ -1168,7 +1554,10 @@ pub(crate) mod tests {
             ram_available_mib: 512.0,
             ..base.clone()
         };
-        let strict = CheckIdleArgs { max_vram_mib: Some(2048.0), ..args.clone() };
+        let strict = CheckIdleArgs {
+            max_vram_mib: Some(2048.0),
+            ..args.clone()
+        };
         let (idle, reasons) = evaluate_idle(&busy, &strict);
         assert!(!idle);
         assert_eq!(
@@ -1200,7 +1589,10 @@ pub(crate) mod tests {
         );
         assert_eq!(result_doc["schema"], json!("virage.idle"));
         assert_eq!(result_doc["status"], json!("BUSY"));
-        assert_eq!(result_doc["last_sample"]["schema"], json!("virage.idle.sample"));
+        assert_eq!(
+            result_doc["last_sample"]["schema"],
+            json!("virage.idle.sample")
+        );
         assert_eq!(result_doc["thresholds"]["max_vram_mib"], json!(2048.0));
     }
 }

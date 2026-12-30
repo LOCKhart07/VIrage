@@ -58,11 +58,19 @@ starts a run on every launch):
 | `BENCHMARK_METRICS_DIR` | Optional | Your own collector folder (see [Collector contract](collectors.md)); default `<series>/metrics` |
 | `BENCHMARK_PORT_MANIFEST` | Optional | Your `port.json` (see [Port settings](port-settings.md)) |
 
+See [PortWatch](portwatch.md) for the two reference presets and the rules for partial results after exit code 21.
+
 Other overrides exist (`VIRAGE_LABEL`, `VIRAGE_PRESET`, `VIRAGE_OVERLAY`, …):
 see `crates/model/src/config.rs`. The older `BENCHFLIGHT_*` names are still
 accepted as aliases for all of 1.x (with one warning line in the DLL log).
 Check a custom INI before you ship it with `VIrage-App check-ini VIrage.ini`
 (exit 0 = no warnings).
+
+### Diagnosing unexpected story scripts
+
+For a separate diagnostic launch with `VIRAGE_AUTO=1` and `VIRAGE_EXIT=1`, set `VIRAGE_TRACE_SCRIPTS=1` in the game's environment. With verified startup support, search `VIrage.log` for `script trace`. The first visible tick gives a baseline. Each newly observed active thread logs its tick, run ID (or `outside`), thread ID, hash and known startup name. Compare the times with the first appearance of black bars. Unknown hashes do not identify a mission by themselves.
+
+The trace only observes. Incomplete scans or dropped log lines leave gaps. An empty trace cannot prove that no script ran. Remove the variable before collecting benchmark results, since reading the list each tick adds work.
 
 ### Default tracks
 

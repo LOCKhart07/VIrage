@@ -16,6 +16,7 @@ pub mod config;
 pub mod folder;
 pub mod framegen;
 pub mod html;
+pub mod gpu;
 pub mod math;
 pub mod platform;
 pub mod port_settings;

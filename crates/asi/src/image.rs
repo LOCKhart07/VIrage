@@ -323,6 +323,11 @@ pub struct BuildCheck {
     pub startup_sites: Vec<SiteCheck>,
     /// Every `.data` global the start-up skip reads is readable.
     pub startup_globals_ok: bool,
+    /// The idle camera's sites (`title::idle::SITES`): a mismatch leaves the
+    /// idle camera alone, never stops the benchmark.
+    pub idle_sites: Vec<SiteCheck>,
+    /// The camera director global is readable.
+    pub idle_globals_ok: bool,
 }
 
 impl BuildCheck {
@@ -394,13 +399,35 @@ impl BuildCheck {
         out
     }
 
+    /// The title's idle camera may be kept away: the build is verified and every
+    /// idle camera site and global matches.
+    pub fn idle_ready(&self) -> bool {
+        self.verified() && self.idle_globals_ok && self.idle_sites.iter().all(|s| s.state == SiteState::Ok)
+    }
+
+    /// Why the idle camera is left alone (empty when it may be kept away).
+    pub fn idle_problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.verified() {
+            out.push("the build check failed".to_owned());
+        }
+        for s in self.idle_sites.iter().filter(|s| s.state != SiteState::Ok) {
+            out.push(format!("{} (rva {:#x}): {}", s.name, s.rva, s.state.describe()));
+        }
+        if !self.idle_globals_ok {
+            out.push("the camera director global is not readable".to_owned());
+        }
+        out
+    }
+
     /// `(name, status)` pairs for the run document: the benchmark's sites,
-    /// then the settings reader's, then the start-up skip's.
+    /// then the settings reader's, the start-up skip's and the idle camera's.
     pub fn site_list(&self) -> Vec<(String, String)> {
         self.sites
             .iter()
             .chain(&self.settings_sites)
             .chain(&self.startup_sites)
+            .chain(&self.idle_sites)
             .map(|s| (s.name.to_owned(), s.state.describe()))
             .collect()
     }
@@ -448,6 +475,9 @@ pub fn verify_build(m: &impl Memory, image: Image) -> BuildCheck {
     let startup_globals_ok = title::startup::GLOBALS
         .iter()
         .all(|&(rva, width)| read_vec(m, base + rva, width).is_some());
+    let idle_globals_ok = title::idle::GLOBALS
+        .iter()
+        .all(|&(rva, width)| read_vec(m, base + rva, width).is_some());
     BuildCheck {
         image,
         anchors: anchors_match(m, base),
@@ -458,6 +488,8 @@ pub fn verify_build(m: &impl Memory, image: Image) -> BuildCheck {
         settings_globals_ok,
         startup_sites: check_sites(m, base, title::startup::SITES.into_iter()),
         startup_globals_ok,
+        idle_sites: check_sites(m, base, title::idle::SITES.into_iter()),
+        idle_globals_ok,
     }
 }
 
@@ -581,6 +613,7 @@ pub(crate) mod tests {
                 .chain(title::ANCHORS)
                 .chain(title::settings::SITES)
                 .chain(title::startup::SITES)
+                .chain(title::idle::SITES)
             {
                 m.map(base + s.rva, s.bytes);
             }
@@ -701,7 +734,9 @@ pub(crate) mod tests {
         assert_eq!(check.settings_sites.len(), 12);
         assert!(check.startup_ready(), "{:?}", check.startup_problems());
         assert_eq!(check.startup_sites.len(), 7);
-        assert_eq!(check.site_list().len(), 27);
+        assert!(check.idle_ready(), "{:?}", check.idle_problems());
+        assert_eq!(check.idle_sites.len(), 4);
+        assert_eq!(check.site_list().len(), 31);
         assert_eq!(check.site_list()[8], ("settings:holder-thunk".to_owned(), "ok".to_owned()));
         assert_eq!(
             check.site_list()[20],
@@ -735,6 +770,21 @@ pub(crate) mod tests {
         assert!(!verify_build(&ro, img).verified());
         assert!(!verify_build(&ro, img).settings_ready(), "never without a verified build");
         assert!(!verify_build(&ro, img).startup_ready(), "never without a verified build");
+    }
+
+    #[test]
+    fn an_idle_camera_mismatch_leaves_only_the_idle_camera_alone() {
+        let base = title::PREFERRED_BASE;
+        let mut m = FakeMemory::title_at(base, true);
+        let Probe::Found(img) = discover(&m, None, false) else { panic!() };
+        let site = title::idle::COMPARE;
+        m.map(base + site.rva + 1, &[0x90]);
+        let check = verify_build(&m, img);
+        assert!(check.verified() && check.startup_ready() && !check.idle_ready());
+        assert_eq!(
+            check.idle_problems(),
+            [format!("idle:FUN_14420DE10+0xE7 (rva {:#x}): bytes differ", site.rva)]
+        );
     }
 
     #[test]
@@ -967,6 +1017,7 @@ pub(crate) mod tests {
                     .chain(title::ANCHORS)
                     .chain(title::settings::SITES)
                     .chain(title::startup::SITES)
+                    .chain(title::idle::SITES)
             };
             for s in code() {
                 r.write(base + s.rva, s.bytes);
@@ -978,6 +1029,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .chain(title::settings::GLOBALS)
                 .chain(title::startup::GLOBALS)
+                .chain(title::idle::GLOBALS)
             {
                 r.commit(base + rva, width);
             }

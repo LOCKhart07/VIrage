@@ -10,10 +10,10 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
 use virage_model::config::{Config, OverlayMode, Override, parse_hotkey};
 use virage_model::route::SHIPPED_ROUTES;
 use virage_model::settings::Preset;
-use serde_json::{Value, json};
 
 pub const GUI_CONFIG_SCHEMA: &str = "virage.gui.config";
 /// Legacy v0.1 GUI config schema accepted across 1.x (#49).
@@ -103,6 +103,31 @@ impl LoadMode {
     }
 }
 
+/// Explicit profile choice. Some native builds have the same executable name
+/// as the launcher. Never infer the launch contract from that name alone.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum LaunchMode {
+    #[default]
+    Port,
+    Hustler,
+    Clancy,
+    NativeLocal,
+}
+impl LaunchMode {
+    pub fn key(self) -> &'static str {
+        match self { Self::Port=>"port", Self::Hustler=>"native_hustler", Self::Clancy=>"native_clancy", Self::NativeLocal=>"native_local" }
+    }
+    pub fn parse(key:&str)->Self {
+        match key { "native_hustler"=>Self::Hustler, "native_clancy"=>Self::Clancy,"native_local"=>Self::NativeLocal,_=>Self::Port }
+    }
+    pub fn game_var(self)->Option<&'static str>{
+        match self { Self::Clancy=>Some("CLANCY_GAME_DIR"),Self::Hustler=>Some("LARP_GAME_DIR"),_=>None }
+    }
+    pub fn title(self)->&'static str {
+        match self {Self::Port=>"Standard port",Self::Hustler=>"Native · Hustler (LARP_GAME_DIR)", Self::Clancy=>"Native · Clancy (CLANCY_GAME_DIR)",Self::NativeLocal=>"Native · Assets next to executable"}
+    }
+}
+
 /// One port installation profile managed by the runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortProfile {
@@ -114,6 +139,7 @@ pub struct PortProfile {
     pub game_dir: String,
     pub extra_args: String,
     pub load_mode: LoadMode,
+    pub launch_mode: LaunchMode,
     pub label: String,
 }
 
@@ -126,6 +152,7 @@ impl Default for PortProfile {
             game_dir: String::new(),
             extra_args: String::new(),
             load_mode: LoadMode::ModsFolder,
+            launch_mode: LaunchMode::Port,
             label: String::new(),
         }
     }
@@ -140,6 +167,7 @@ impl PortProfile {
             "game_dir": self.game_dir,
             "extra_args": self.extra_args,
             "load_mode": self.load_mode.key(),
+            "launch_mode":self.launch_mode.key(),
             "label": self.label,
         })
     }
@@ -152,6 +180,7 @@ impl PortProfile {
             mods_dir: s("mods_dir", ""),
             game_dir: s("game_dir", ""),
             extra_args: s("extra_args", ""),
+            launch_mode: LaunchMode::parse(&s("launch_mode","port")),
             load_mode: v
                 .get("load_mode")
                 .and_then(Value::as_str)
@@ -225,6 +254,27 @@ pub fn sanitize_label(raw: &str) -> String {
 }
 
 impl RunSettings {
+    /// Keep a PortWatch track together in one launch. Each pass gets its own
+    /// warm-up, measured run and result directory.
+    pub fn apply_preset(&mut self) {
+        if self.preset.is_portwatch() {
+            self.route = virage_model::track::REFERENCE_PATH.to_owned();
+            self.proof_screenshots = true;
+            self.measured_runs = 1;
+            self.prewarm_first = true;
+            self.run_mode = RunMode::SameSession;
+        }
+    }
+
+    pub fn select_preset(&mut self, next: Preset) {
+        if self.preset.is_portwatch() && !next.is_portwatch() {
+            self.route = Self::default().route;
+            self.proof_screenshots = false;
+        }
+        self.preset = next;
+        self.apply_preset();
+    }
+
     /// Converts GUI settings into a validated [`Config`] ready for `to_ini()`.
     pub fn to_config(&self) -> Config {
         let defaults = Config::default();
@@ -237,7 +287,7 @@ impl RunSettings {
         } else {
             PathBuf::from(self.route.trim())
         };
-        Config {
+        let mut cfg = Config {
             hotkey_vk,
             hotkey_name,
             auto_start: false,
@@ -270,7 +320,9 @@ impl RunSettings {
             series_dir: None,
             first_run_index: 1,
             series_runs: None,
-        }
+        };
+        cfg.apply_portwatch();
+        cfg
     }
 
     pub fn to_json(&self) -> Value {
@@ -299,8 +351,11 @@ impl RunSettings {
                 .filter(|x| x.is_finite())
                 .map_or(fallback, |x| x.clamp(lo, hi))
         };
-        Self {
-            route: v.get("route").and_then(Value::as_str).map_or(d.route, str::to_owned),
+        let mut settings = Self {
+            route: v
+                .get("route")
+                .and_then(Value::as_str)
+                .map_or(d.route, str::to_owned),
             preset: v
                 .get("preset")
                 .and_then(Value::as_str)
@@ -311,8 +366,16 @@ impl RunSettings {
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
                 .map_or(d.measured_runs, |n| n.clamp(1, 100)),
-            prewarm_first: v.get("prewarm_first").and_then(Value::as_bool).unwrap_or(d.prewarm_first),
-            between_runs_pause_s: num_f64("between_runs_pause_s", d.between_runs_pause_s, 0.0, 600.0),
+            prewarm_first: v
+                .get("prewarm_first")
+                .and_then(Value::as_bool)
+                .unwrap_or(d.prewarm_first),
+            between_runs_pause_s: num_f64(
+                "between_runs_pause_s",
+                d.between_runs_pause_s,
+                0.0,
+                600.0,
+            ),
             overlay: v
                 .get("overlay")
                 .and_then(Value::as_str)
@@ -326,16 +389,29 @@ impl RunSettings {
                 .get("strict_sys_pause")
                 .and_then(Value::as_bool)
                 .unwrap_or(d.strict_sys_pause),
-            max_streaming_pause_ms: num_f64("max_streaming_pause_ms", d.max_streaming_pause_ms, 0.0, 60_000.0),
+            max_streaming_pause_ms: num_f64(
+                "max_streaming_pause_ms",
+                d.max_streaming_pause_ms,
+                0.0,
+                60_000.0,
+            ),
             auto_start_delay_s: num_f64("auto_start_delay_s", d.auto_start_delay_s, 0.0, 600.0),
-            hotkey: v.get("hotkey").and_then(Value::as_str).map_or(d.hotkey, str::to_owned),
-            label: v.get("label").and_then(Value::as_str).map_or(d.label, str::to_owned),
+            hotkey: v
+                .get("hotkey")
+                .and_then(Value::as_str)
+                .map_or(d.hotkey, str::to_owned),
+            label: v
+                .get("label")
+                .and_then(Value::as_str)
+                .map_or(d.label, str::to_owned),
             run_mode: v
                 .get("run_mode")
                 .and_then(Value::as_str)
                 .and_then(RunMode::parse)
                 .unwrap_or(d.run_mode),
-        }
+        };
+        settings.apply_preset();
+        settings
     }
 }
 
@@ -436,7 +512,9 @@ impl GuiConfig {
     }
 
     pub fn active_profile(&self) -> Option<&PortProfile> {
-        self.profiles.get(self.selected_profile).or_else(|| self.profiles.first())
+        self.profiles
+            .get(self.selected_profile)
+            .or_else(|| self.profiles.first())
     }
 
     pub fn active_profile_mut(&mut self) -> &mut PortProfile {
@@ -469,7 +547,11 @@ impl GuiConfig {
             let mods = Path::new(p.mods_dir.trim());
             let results = mods.join("VIrage").join("results");
             let legacy = mods.join("BenchFlight").join("results");
-            return if !results.is_dir() && legacy.is_dir() { legacy } else { results };
+            return if !results.is_dir() && legacy.is_dir() {
+                legacy
+            } else {
+                results
+            };
         }
         PathBuf::from("VIrage").join("results")
     }
@@ -506,7 +588,9 @@ impl GuiConfig {
         Self {
             profiles,
             selected_profile,
-            settings: v.get("settings").map_or_else(RunSettings::default, RunSettings::from_json),
+            settings: v
+                .get("settings")
+                .map_or_else(RunSettings::default, RunSettings::from_json),
             results_root: v
                 .get("results_root")
                 .and_then(Value::as_str)
@@ -545,11 +629,19 @@ impl GuiConfig {
                     None => return (Self::default(), None),
                 }
             }
-            Err(e) => return (Self::default(), Some(format!("could not read {}: {e}", path.display()))),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("could not read {}: {e}", path.display())),
+                );
+            }
         };
         match std::fs::read_to_string(&read_path) {
             Ok(t) => Self::parse_loaded(&read_path, &t, legacy_note),
-            Err(e) => (Self::default(), Some(format!("could not read {}: {e}", read_path.display()))),
+            Err(e) => (
+                Self::default(),
+                Some(format!("could not read {}: {e}", read_path.display())),
+            ),
         }
     }
 
@@ -558,7 +650,11 @@ impl GuiConfig {
             Ok(v) => {
                 let schema_note = match v.get("schema") {
                     None => None,
-                    Some(Value::String(s)) if s == GUI_CONFIG_SCHEMA || s == LEGACY_GUI_CONFIG_SCHEMA => None,
+                    Some(Value::String(s))
+                        if s == GUI_CONFIG_SCHEMA || s == LEGACY_GUI_CONFIG_SCHEMA =>
+                    {
+                        None
+                    }
                     Some(other) => Some(format!(
                         "unrecognized schema {other} in {} (expected {GUI_CONFIG_SCHEMA}; loading known fields)",
                         path.display()
@@ -574,7 +670,10 @@ impl GuiConfig {
             }
             Err(e) => (
                 Self::default(),
-                Some(format!("invalid JSON in {} (using defaults): {e}", path.display())),
+                Some(format!(
+                    "invalid JSON in {} (using defaults): {e}",
+                    path.display()
+                )),
             ),
         }
     }
@@ -594,8 +693,12 @@ impl GuiConfig {
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         if let Err(rename_err) = std::fs::rename(&tmp, path) {
             // Windows rename can fail if target exists across some filesystems.
-            std::fs::write(path, format!("{body}\n"))
-                .map_err(|e| format!("cannot write {} ({rename_err}; fallback: {e})", path.display()))?;
+            std::fs::write(path, format!("{body}\n")).map_err(|e| {
+                format!(
+                    "cannot write {} ({rename_err}; fallback: {e})",
+                    path.display()
+                )
+            })?;
             let _ = std::fs::remove_file(&tmp);
         }
         Ok(())
@@ -627,6 +730,7 @@ mod tests {
                     game_dir: r"D:\Games\TitleReadOnly".into(),
                     extra_args: "--windowed --mods-dir mods".into(),
                     load_mode: LoadMode::ModsFolder,
+            launch_mode: LaunchMode::Port,
                     label: "legend-dlss".into(),
                 },
                 PortProfile {
@@ -636,6 +740,7 @@ mod tests {
                     game_dir: r"D:\Games\TitleReadOnly".into(),
                     extra_args: String::new(),
                     load_mode: LoadMode::ModsFolder,
+            launch_mode: LaunchMode::Port,
                     label: "victory-native".into(),
                 },
             ],
@@ -714,15 +819,25 @@ mod tests {
         assert!(warn.is_none(), "{warn:?}");
         assert_eq!(from_legacy, cfg);
         from_legacy.save(&cfg_path).unwrap();
-        let resaved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let resaved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(resaved["schema"], json!(GUI_CONFIG_SCHEMA));
 
         // Non-string schema value produces a clear warning instead of silently passing.
         let mut bad_schema = cfg.to_json();
         bad_schema["schema"] = json!(2);
-        std::fs::write(&cfg_path, serde_json::to_string_pretty(&bad_schema).unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&bad_schema).unwrap(),
+        )
+        .unwrap();
         let (_, bad_warn) = GuiConfig::load(&cfg_path);
-        assert!(bad_warn.as_deref().is_some_and(|w| w.contains("unrecognized schema 2")), "{bad_warn:?}");
+        assert!(
+            bad_warn
+                .as_deref()
+                .is_some_and(|w| w.contains("unrecognized schema 2")),
+            "{bad_warn:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

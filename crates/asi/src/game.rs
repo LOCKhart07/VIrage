@@ -111,14 +111,17 @@ pub struct Title {
     clear_weather: ClearWeatherFn,
     /// Only when every `title::startup` site and global checked out.
     startup: Option<StartupEntries>,
+    /// Only when every `title::idle` site and global checked out.
+    idle: bool,
 }
 
 impl Title {
     /// # Safety
     /// `base` must be the image of build 1.0.2.1 with every site of
     /// [`crate::image::verify_build`] verified; `startup` only if
-    /// [`crate::image::BuildCheck::startup_ready`] said so.
-    pub unsafe fn new(base: usize, startup: bool) -> Self {
+    /// [`crate::image::BuildCheck::startup_ready`] said so, `idle` only if
+    /// [`crate::image::BuildCheck::idle_ready`] did.
+    pub unsafe fn new(base: usize, startup: bool, idle: bool) -> Self {
         // SAFETY: for every transmute below, the entry bytes of the function
         // were verified at `base` and the signature is its verified 1.0.2.1 ABI.
         unsafe {
@@ -136,6 +139,7 @@ impl Title {
                         base + title::startup::RENDER_SCRIPT_CAMS.rva,
                     ),
                 }),
+                idle,
             }
         }
     }
@@ -527,6 +531,18 @@ impl EnvAccess for Title {
     fn set_dof_mode(&self, manager: usize, mode: i32) -> bool {
         mem::write_bytes(manager + title::DOF_MODE_OFFSET, &mode.to_le_bytes())
     }
+    fn reset_idle_timer(&self) -> bool {
+        if !self.idle {
+            return false;
+        }
+        let director = self.get::<u64>(title::idle::DIRECTOR);
+        if !mem::ptr_ok(director) {
+            return false;
+        }
+        let director = director as usize;
+        mem::write_bytes(director + title::idle::TIMER, &0u32.to_le_bytes());
+        mem::read_u8(director + title::idle::ACTIVE) == Some(1)
+    }
 }
 
 #[cfg(test)]
@@ -539,7 +555,7 @@ mod tests {
         // `write_camera` neither reads globals nor calls title functions, so
         // any base works here (the function pointers are never called).
         // SAFETY: see above; no function pointer of `t` is invoked.
-        let t = unsafe { Title::new(0x1_4000_0000, false) };
+        let t = unsafe { Title::new(0x1_4000_0000, false, false) };
         let mut frame = [0xAAu8; cam_frame::SIZE];
         // Title flags: shallow DoF on, a pending cut, unrelated bit 0x100.
         frame[cam_frame::FLAGS..cam_frame::FLAGS + 2].copy_from_slice(&(0x0020u16 | 0x000C | 0x0100).to_le_bytes());
@@ -627,6 +643,32 @@ mod tests {
         assert!(!l.world_live(), "no player");
     }
 
+    #[test]
+    fn the_idle_timer_is_reset_only_with_verified_sites_and_a_director() {
+        use title::idle;
+        let mut global = vec![0u64; 2];
+        let mut director = vec![0u32; 0x400];
+        director[idle::TIMER / 4] = 40_000;
+        director[idle::TIMER / 4 + 1] = 7;
+        // A base that puts the director global into `global`: nothing else
+        // of the title is touched.
+        let base = (global.as_ptr() as usize).wrapping_sub(idle::DIRECTOR);
+        // SAFETY: no function pointer is invoked, only that global is read.
+        let (t, off) = unsafe { (Title::new(base, false, true), Title::new(base, false, false)) };
+        assert!(!t.reset_idle_timer(), "no director yet");
+        // SAFETY: inside `global`; volatile, as the title's reads are.
+        unsafe { global.as_mut_ptr().write_volatile(director.as_ptr() as u64) };
+        // SAFETY: inside `director`.
+        let timer = |i: usize| unsafe { director.as_ptr().add(idle::TIMER / 4 + i).read_volatile() };
+        assert!(!off.reset_idle_timer());
+        assert_eq!(timer(0), 40_000, "left alone when the sites did not match");
+        assert!(!t.reset_idle_timer());
+        assert_eq!((timer(0), timer(1)), (0, 7), "only the count is written");
+        // SAFETY: inside `director`.
+        unsafe { director.as_ptr().cast_mut().cast::<u8>().add(idle::ACTIVE).write_volatile(1) };
+        assert!(t.reset_idle_timer(), "still showing on this tick");
+    }
+
     /// The start-up access of the real `Title` over a synthetic image in this
     /// process: the thread list globals, thread objects on the heap, a kill
     /// entry in `.text` reached through a vtable in `.rdata`, and the fade
@@ -704,7 +746,7 @@ mod tests {
         put(st::THREADS, array.as_ptr() as u64, 8);
         put(st::THREAD_COUNT, array.len() as u64, 2);
         // SAFETY: the code and globals this test placed at their RVAs.
-        let t = unsafe { Title::new(base, true) };
+        let t = unsafe { Title::new(base, true, false) };
         let state = |i: usize| {
             // SAFETY: inside the object.
             unsafe { objects[i].as_ptr().cast::<u8>().add(st::THREAD_STATE).read() }

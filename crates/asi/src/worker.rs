@@ -292,6 +292,9 @@ pub fn load_routes(root: &Path, config: &Config) -> Result<Vec<LoadedRoute>, Str
     let track = virage_model::track::resolve_track(&path)
         .map_err(|e| format!("track {shown}: {}", virage_model::privacy::redact_paths(&e)))?;
     let count = track.passes.len();
+    if config.preset.is_portwatch() && (count != 7 || track.sha256 != virage_model::track::REFERENCE_SHA256) {
+        return Err("PortWatch requires the original virage-reference track and all six zone files. Reinstall the shipped tracks.".into());
+    }
     let mut out = Vec::with_capacity(count);
     let mut refused = Vec::new();
     for (i, pass) in track.passes.iter().enumerate() {
@@ -499,6 +502,7 @@ pub struct Context {
     pub system: SystemInfo,
     pub mod_sha256: String,
     pub port_sha256: String,
+    pub shader_heap_bytes: Option<u32>,
     pub notes: Vec<String>,
     /// One DXGI factory for the whole session (adapter choice for the
     /// telemetry and the background sampler of every run).
@@ -568,7 +572,6 @@ impl Context {
                 .expect("non-static route always has a built ArcSpline");
             Arc::new(FlightPass::new(route, spline, env))
         };
-        #[cfg_attr(not(all(windows, feature = "interactive")), allow(unused_mut))]
         let mut plan = Plan::from_pass(
             kind,
             pass,
@@ -576,8 +579,7 @@ impl Context {
             self.config.max_streaming_pause_ms,
             max_frames,
         );
-        #[cfg(all(windows, feature = "interactive"))]
-        if self.config.proof_screenshots && kind != RunKind::Prewarm {
+        if cfg!(windows) && self.config.proof_screenshots && kind != RunKind::Prewarm {
             plan.snapshot_times_s = if self.route.route.static_camera {
                 vec![0.0]
             } else {
@@ -611,6 +613,9 @@ impl Context {
             // The whole series' measured runs, also when the runner flies
             // them in several processes.
             runs_planned: self.config.series_runs.unwrap_or(self.config.measured_runs),
+            nvidia_shader_heap_bytes: self.shader_heap_bytes,
+            native_mode: std::env::var("VIRAGE_NATIVE_MODE").ok()
+                .filter(|s|matches!(s.as_str(),"native_hustler"|"native_clancy"|"native_local")),
             series_id: series_id.to_owned(),
             started_utc: started_utc.to_owned(),
             label: self.config.label.clone(),
@@ -1418,6 +1423,7 @@ fn setup(
             .join("; ")
     );
     let mod_sha256 = file_sha256(&paths.module).unwrap_or_default();
+    let shader_heap_bytes = virage_sys::shader_heap::shader_heap_bytes(&paths.host_exe);
     let port_sha256 = file_sha256(&paths.host_exe).unwrap_or_default();
     info!("sha256 of {}: {mod_sha256}", file_name_of(&paths.module));
     log::flush();
@@ -1575,12 +1581,21 @@ fn setup(
             check.startup_problems().join("; ")
         );
     }
+    if check.idle_ready() {
+        info!("idle camera: all {} sites match (kept away during a run)", title::idle::SITES.len());
+    } else {
+        warn!(
+            "idle camera: not handled ({}); without player input the title soon shows black bars and depth of field",
+            check.idle_problems().join("; ")
+        );
+    }
     if !crate::module_pinned() {
         return Err("VIrage.asi could not be pinned in memory, so no hook is installed (an unload would leave the title jumping into freed code)".into());
     }
     // SAFETY: the image and every site were verified just above; the
-    // start-up entries only if their own sites and globals checked out.
-    let title_access = unsafe { crate::game::Title::new(img.base, check.startup_ready()) };
+    // start-up entries and the idle camera only if their own sites and globals
+    // checked out.
+    let title_access = unsafe { crate::game::Title::new(img.base, check.startup_ready(), check.idle_ready()) };
     let rt = runtime::init(title_access)?;
     for (site, cb) in [
         (title::SCR_THREAD_UPDATE_ALL, runtime::on_script_tick as crate::hook::Callback),
@@ -1630,6 +1645,7 @@ fn setup(
         system,
         mod_sha256,
         port_sha256,
+        shader_heap_bytes,
         notes,
         dxgi,
         settings,
@@ -2173,6 +2189,12 @@ impl Samplers {
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new().name("benchflight-sampler".into()).spawn(move || {
             below_normal_priority();
+            // The optional NVML handle never leaves this worker thread.
+            let gpu=if std::env::var("VIRAGE_GPU_SENSORS").as_deref()==Ok("0"){None}else{
+                virage_sys::gpu::Sensors::open(&telemetry.telemetry.adapter)
+            };
+            let mut next_gpu=0.0;
+            if let Some(ref sensors)=gpu {telemetry.telemetry.gpu.limits_w=sensors.limits_w;}
             let mut measuring = false;
             while !flag.load(Ordering::Relaxed) {
                 let st = rt.status();
@@ -2182,6 +2204,10 @@ impl Samplers {
                 {
                     let t = runtime::qpc_now().saturating_sub(q0) as f64 / rt.qpc_freq as f64;
                     telemetry.poll(t);
+                    if t>=next_gpu && let Some(ref sensors)=gpu {
+                        telemetry.telemetry.gpu.samples.push((t,sensors.values()));
+                        next_gpu=t.floor()+1.0;
+                    }
                     if let Some(b) = background.as_mut() {
                         if !measuring {
                             b.start_measurement();
@@ -2415,17 +2441,18 @@ fn fly(ctx: &Context, rt: &'static Runtime, dir: &Path, kind: RunKind, index: us
             // hiding the overlay (no timeout/cancel raced ahead).
             let still_holding = {
                 let cur = rt.status();
-                cur.run_id == run_id && cur.phase == Phase::Snapshots && cur.snapshot_index == Some(idx)
+                cur.run_id == run_id && cur.snapshot_ready && cur.snapshot_index == Some(idx)
             };
             if still_holding {
-                match crate::snapshot::capture_and_write(dir, &kind.stem(), idx, st.snapshot_t_s) {
+                let applied = settings.end.as_ref().and_then(|r| r.as_ref().ok());
+                match crate::snapshot::capture_and_write(dir, &kind.stem(), idx, st.snapshot_t_s, applied) {
                     Ok(entry) => {
                         // Reject if the pose timed out/changed mid-capture so
                         // we never seal pixels from a later pose under `idx`.
                         let still_same = {
                             let cur = rt.status();
                             cur.run_id == run_id
-                                && cur.phase == Phase::Snapshots
+                                && cur.snapshot_ready
                                 && cur.snapshot_index == Some(idx)
                         };
                         if still_same {
@@ -2518,14 +2545,12 @@ fn fly(ctx: &Context, rt: &'static Runtime, dir: &Path, kind: RunKind, index: us
         if let Some(u) = &upscalers {
             info!("{}: upscaler runtimes loaded (not proof of use) {}", kind.stem(), u.short());
         }
+        // One priority picture for the entire track, from its first pass.
+        if c.preset.is_portwatch() && ctx.passes.first().is_some_and(|p| p.sha256 == ctx.route.sha256) {
+            crate::snapshot::mark_first(&mut snapshot_items);
+        }
         let snapshots = if !c.proof_screenshots || kind == RunKind::Prewarm {
             SnapshotsRecord::disabled()
-        } else if cfg!(not(all(windows, feature = "interactive"))) || snapshot_failed.as_deref() == Some("headless_disabled") {
-            SnapshotsRecord {
-                enabled: true,
-                status: "headless_disabled".to_owned(),
-                items: Vec::new(),
-            }
         } else if expected_snapshots > 0 && snapshot_items.len() == expected_snapshots && snapshot_failed.is_none() {
             SnapshotsRecord {
                 enabled: true,
@@ -2724,7 +2749,11 @@ mod tests {
             assert!(p.spline.is_some());
         }
         c.route = PathBuf::from(r"tracks\virage-reference.toml");
+        c.preset = Preset::PortWatchSeriesX;
         let reference = load_routes(&repo, &c).unwrap();
+        assert_eq!(reference.len(), 7);
+        c.route = PathBuf::from("tracks/atlantic-day-night.toml");
+        assert!(load_routes(&repo, &c).is_err());
         assert!(reference.iter().any(|p| !p.route.camera_path.is_empty()), "recorded paths load");
     }
 
@@ -2764,6 +2793,7 @@ mod tests {
             },
             mod_sha256: "1".repeat(64),
             port_sha256: "2".repeat(64),
+            shader_heap_bytes: None,
             notes: Vec::new(),
             dxgi: None,
             settings: Err("settings reader off in this test".into()),
@@ -2846,6 +2876,114 @@ mod tests {
         let c = Config::parse("time_of_day = 21:30\nweather = keep\ndisable_dof = false\n", &mut w);
         let e = effective_env(&c, &route);
         assert_eq!((e.time, e.weather, e.disable_dof), (Some((21, 30)), None, false));
+    }
+
+    /// Exercises the real writer and shipped routes without a game. Optional
+    /// export is only to a fresh folder, never into a tester's results.
+    #[test]
+    fn portwatch_offline_samples() {
+        use crate::settings::tests::{put, sample_block};
+        use virage_model::settings::{BASE_PROFILE_OFFSET, Raw};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let export = std::env::var_os("VIRAGE_WRITE_PORTWATCH_SAMPLES").is_some();
+        let root = if export {
+            let path = repo.join("local/portwatch-samples");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::create_dir(&path).expect("use a fresh local/portwatch-samples folder");
+            path
+        } else {
+            temp_dir("portwatch")
+        };
+        for preset in [Preset::PortWatchSeriesX, Preset::PortWatchSeriesS] {
+            let mut ctx = context(&root, Config::default());
+            let mut warnings = Vec::new();
+            ctx.config.apply_env(|key| match key {
+                "VIRAGE_PRESET" => Some(preset.key().to_owned()),
+                "VIRAGE_RUNS" => Some("3".to_owned()),
+                "VIRAGE_WARMUP_RUNS" => Some("0".to_owned()),
+                _ => None,
+            }, &mut warnings);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let (output, profile, render) = preset.target().unwrap();
+            let mut block = sample_block(title::PREFERRED_BASE);
+            block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET + 4].copy_from_slice(&profile.to_le_bytes());
+            put(&mut block, "video.resolutionFullscreen", &[output[0].to_le_bytes(), output[1].to_le_bytes()].concat());
+            put(&mut block, "advanced.scalingMode", &0u32.to_le_bytes());
+            let rt = if preset == Preset::PortWatchSeriesX { 3u32 } else { 0 };
+            put(&mut block, "advanced.rtDirectionalShadows", &rt.to_le_bytes());
+            put(&mut block, "advanced.rtLocalShadows", &rt.to_le_bytes());
+            let snap = Snapshot::decode(&Raw {
+                block, output, render: render.unwrap(), pending_apply: false,
+                restart_pending: false, scaling_applied: 0,
+            }).unwrap();
+            let routes = load_routes(&repo, &ctx.config).unwrap();
+            assert_eq!(routes.len(), 7);
+            for (index, route) in routes.into_iter().enumerate() {
+                let name = format!("pass_{:02}_{}", index + 1, route.route.name);
+                let dir = root.join(preset.key()).join(&name);
+                std::fs::create_dir_all(&dir).unwrap();
+                ctx.env = effective_env(&ctx.config, &route.route);
+                ctx.notes = vec!["SYNTHETIC OFFLINE TEST. Never submit to a leaderboard.".into(), route.note.clone().unwrap()];
+                ctx.route = route;
+                std::fs::write(dir.join(&ctx.route.file_name), &ctx.route.bytes).unwrap();
+                let mut docs = Vec::new();
+                let mut prewarm = None;
+                for (i, kind) in ctx.config.run_plan().into_iter().enumerate() {
+                    let mut sim = Sim::new();
+                    let mut p = ctx.plan(kind);
+                    assert_eq!(p.snapshot_times_s.len(), if i == 0 || !cfg!(windows) { 0 } else { 2 });
+                    // This fixture has no window. The capture tests exercise pixels separately.
+                    p.snapshot_times_s.clear();
+                    sim.engine.start(p).unwrap();
+                    for n in 0..60_000 {
+                        sim.frame(16.0 + (n % 7) as f64 * 0.1 + i as f64 + index as f64 * 0.05, 0, false, 1);
+                        if sim.engine.phase() == Phase::Done {
+                            break;
+                        }
+                    }
+                    let result = sim.engine.take_result().unwrap();
+                    assert!(result.valid(), "{name} {:?}", result.invalid_reason);
+                    let frames = result.frames.len() as u64;
+                    // Include a full-size test pattern in the first exported
+                    // pass for importers. No game, desktop or live capture.
+                    let snapshots = if export && index == 0 && kind != RunKind::Prewarm {
+                        let [w, h] = output;
+                        let mut rgb = vec![0; (w * h * 3) as usize];
+                        for (i, px) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                            let (x, y) = (i as u32 % w, i as u32 / w);
+                            *px = [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x / 32 + y / 32) % 2 * 255) as u8];
+                        }
+                        let mut items = vec![crate::snapshot::write_rgb_snapshot(&dir, &kind.stem(), 0, 0.0, w, h, &rgb).unwrap()];
+                        items[0].render = Some(snap.render);
+                        crate::snapshot::mark_first(&mut items);
+                        Some(SnapshotsRecord { enabled: true, status: "partial".into(), items })
+                    } else {
+                        None
+                    };
+                    let extras = Extras {
+                        snapshots,
+                        frame_generation: FrameGenCheck::measured(frames, 1, frames),
+                        settings: SettingsRecord { start: Ok(snap.clone()), end: Ok(snap.clone()), prewarm: prewarm.clone() },
+                        first_flight_in_process: kind == RunKind::Prewarm,
+                        ..Extras::default()
+                    };
+                    let (file, doc) = ctx.write_run(&dir, &result, extras, &format!("SYNTHETIC_{name}"), &now_utc()).unwrap();
+                    if kind == RunKind::Prewarm {
+                        prewarm = prewarm_ref(&ctx, &file, &doc, PrewarmRef::THIS_SESSION);
+                    } else {
+                        assert_eq!(doc["settings"]["compliance"]["rated"], true, "{}", doc["settings"]["seal"]);
+                    }
+                    docs.push((file, doc));
+                }
+                assert_eq!(docs.len(), 2);
+                write_series(&dir, &docs, 1, vec!["Synthetic offline fixture".into()]).unwrap();
+                let check = write_report(&dir, &docs, &name, &ctx.route.file_name).unwrap();
+                assert!(check.all_passed(), "{name} {check:?}");
+            }
+        }
+        if !export {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// The whole offline chain: simulated title -> engine -> CSV/JSON/TXT
@@ -3514,15 +3652,10 @@ mod tests {
         let ctx = context(&dir, config);
         std::fs::write(dir.join(&ctx.route.file_name), &ctx.route.bytes).unwrap();
         let mut sim = Sim::new();
-        #[cfg_attr(all(windows, feature = "interactive"), allow(unused_mut))]
         let mut p = ctx.plan(RunKind::Measured(1));
-        #[cfg(all(windows, feature = "interactive"))]
-        assert_eq!(p.snapshot_times_s, vec![0.0]);
-        #[cfg(not(all(windows, feature = "interactive")))]
-        {
-            assert!(p.snapshot_times_s.is_empty(), "headless plan must not schedule snapshot poses");
-            p.snapshot_times_s = vec![0.0];
-        }
+        // Only Windows can take the picture, so only there a pose is held.
+        assert_eq!(p.snapshot_times_s, if cfg!(windows) { vec![0.0] } else { vec![] });
+        p.snapshot_times_s = vec![0.0];
         sim.engine.start(p).unwrap();
 
         let mut captured = Vec::new();
@@ -3569,12 +3702,18 @@ mod tests {
         validate_run(&doc).unwrap();
         assert!(write_series_files(&ctx, &dir, None, "20261215-140000Z_f4", vec![(file.clone(), doc.clone())], false));
 
+        let page = std::fs::read_to_string(dir.join("report.html")).unwrap();
+        assert!(page.contains(r#"<span id="proof-0-0">iVBOR"#));
+        assert!(!page.contains(dir.to_str().unwrap()));
+
         // Tamper with the PNG bytes on disk -> verifier must reject the series.
         std::fs::write(dir.join("run_01_snap_01.png"), b"corrupted").unwrap();
         assert!(
             !write_series_files(&ctx, &dir, None, "20261215-140000Z_f4", vec![(file, doc)], false),
             "tampered snapshot PNG must fail verification"
         );
+        let page = std::fs::read_to_string(dir.join("report.html")).unwrap();
+        assert!(!page.contains(r#"<span id="proof-0-0">"#));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

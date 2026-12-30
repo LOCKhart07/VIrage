@@ -1,6 +1,9 @@
 """Whole runs of record.py against a fake port: no game, no DLL."""
 
 import json
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -11,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from virage import record
+from virage import tree as tree_module
 
 FAKE_PORT = Path(__file__).with_name("fake_port.py")
 
@@ -23,6 +27,9 @@ class FakeMonitor:
     interrupt = False
     SAMPLE_SECONDS = 12
     STARTUP_SAMPLE_SECONDS = 300
+    EXCLUDE_SECONDS = 0
+    # The process ids of each exclude() call.
+    exclusions = []
 
     def __init__(self, log_file, errors, runner):
         pass
@@ -31,7 +38,7 @@ class FakeMonitor:
         pass
 
     def exclude(self, *pids):
-        self.excluded = pids
+        self.exclusions.append(pids)
 
     def sample(self, phase, args, wait=None):
         if self.interrupt:
@@ -59,7 +66,7 @@ def test_stalled_counters_do_not_hide_game_exit(tmp_path):
             return None
 
     game = Game()
-    args = SimpleNamespace(startup_timeout=600)
+    args = SimpleNamespace(startup_timeout=600, hook_timeout=90)
     with pytest.raises(record.RunFailure) as failure:
         record.wait_for_session(
             game, tmp_path, args, [SimpleNamespace(seconds=10)], StalledMonitor(), {}
@@ -99,7 +106,7 @@ def test_first_pass_gets_full_counter_grace_after_slow_startup(tmp_path, monkeyp
         record.wait_for_session(
             Game(),
             tmp_path,
-            SimpleNamespace(startup_timeout=600),
+            SimpleNamespace(startup_timeout=600, hook_timeout=90),
             [SimpleNamespace(seconds=46)],
             Monitor(),
             {},
@@ -159,6 +166,7 @@ def launch(tmp_path, monkeypatch, write_track):
     start.environments = environments
     start.commands = commands
     monkeypatch.setattr(record, "LoadMonitor", FakeMonitor)
+    monkeypatch.setattr(FakeMonitor, "exclusions", [])
     monkeypatch.setattr(record.subprocess, "Popen", popen)
     return start
 
@@ -419,8 +427,272 @@ def test_inject_loads_virage_dll_when_the_port_does_not(launch, monkeypatch, tmp
     assert environment["VICTORY_LOAD_DLLS"].endswith("virage.dll")
     assert "BENCHMARK_BOOT_FALLBACK" not in environment
     assert report["launch"]["inject"] == "injected"
-    [(pid, dll)] = calls
-    assert pid > 0 and dll == environment["VICTORY_LOAD_DLLS"]
+    # Here every process "runs the title" (Python's own launcher may start a child too).
+    assert calls and all(dll == environment["VICTORY_LOAD_DLLS"] for _, dll in calls)
+    assert calls[0][0] == report["launch"]["process_tree"][0]["pid"]
+    assert len({pid for pid, _ in calls}) == len(calls)
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    """A port whose engines run the title as children of the started process and load no
+    DLL themselves. `children` reads their process ids, `calls` lists the injections."""
+    child_file = tmp_path / "children.txt"
+    monkeypatch.setenv("FAKE_PORT_CHILD_FILE", str(child_file))
+    monkeypatch.setenv("FAKE_PORT_CALLS", "0")
+    calls = []
+
+    def children():
+        if not child_file.is_file():
+            return []
+        return [int(pid) for pid in child_file.read_text(encoding="ascii").split()]
+
+    def inject(pid, dll):
+        calls.append(pid)
+        (Path(dll).parent / "virage-loaded.txt").write_text("load-time thread\n")
+        (Path(dll).parent / f"loaded-{pid}").touch()
+
+    monkeypatch.setattr("virage.record.inject", inject)
+    monkeypatch.setattr("virage.record.title_code_running", lambda pid, identity: pid in children())
+    return SimpleNamespace(children=children, calls=calls)
+
+
+def test_inject_follows_the_title_into_a_child(launch, monkeypatch, engine, tmp_path):
+    """A launcher starts the engine as its child: virage.dll goes into the child, the
+    child's load is the game's, and what the port leaves running ends with the run."""
+    monkeypatch.setenv("FAKE_PORT_LEFTOVER", str(tmp_path / "leftover.txt"))
+    code, report = launch("launcher")
+    assert (code, report["status"]) == (0, "complete"), report.get("reason")
+    [child] = engine.children()
+    assert engine.calls == [child]
+    assert report["launch"]["inject"] == "injected"
+    assert [t["pid"] for t in report["launch"]["inject_targets"]] == [child]
+    tree = report["launch"]["process_tree"]
+    assert child in {member["pid"] for member in tree}
+    # Process ids only, no name of a process.
+    assert all(set(member) == {"pid", "parent", "joined_s", "ended"} for member in tree)
+    # The load stream starts without the launcher, then also without the engine.
+    assert FakeMonitor.exclusions[0] == (tree[0]["pid"],)
+    assert any(child in pids for pids in FakeMonitor.exclusions)
+    assert report["launch"]["ended_with_the_game"]
+    assert all(member["ended"] for member in tree)
+    running = {pid for pid, _ in tree_module.processes()}
+    assert running.isdisjoint(member["pid"] for member in tree)
+
+
+def test_a_program_the_port_opened_is_left_alone(launch, monkeypatch, engine, tmp_path):
+    """A browser with the port's changelog, say: a window of its own, outside the port's
+    folder, and it never ran the title."""
+    leftover = tmp_path / "leftover.txt"
+    monkeypatch.setenv("FAKE_PORT_LEFTOVER", str(leftover))
+    monkeypatch.setattr(
+        tree_module,
+        "windowed_pids",
+        lambda: {int(leftover.read_text(encoding="ascii"))} if leftover.is_file() else set(),
+    )
+    code, report = launch("launcher")
+    browser = int(leftover.read_text(encoding="ascii"))
+    try:
+        assert (code, report["status"]) == (0, "complete"), report.get("reason")
+        assert browser in report["launch"]["left_running"]
+        assert "ended_with_the_game" not in report["launch"]
+        assert browser in {pid for pid, _ in tree_module.processes()}
+    finally:
+        os.kill(browser, signal.SIGTERM)
+
+
+def test_a_restart_after_a_recorded_pass_fails_the_run(launch, engine):
+    code, report = launch("restart")
+    assert report["failure"] == {"code": "scenario_mismatch", "pass": 2}, report["reason"]
+    assert code == record.EXIT_CODES["scenario_mismatch"]
+    assert engine.calls == engine.children() and len(engine.calls) == 2
+    assert all(member["ended"] for member in report["launch"]["process_tree"])
+
+
+@pytest.fixture(params=["title seen", "title not seen"])
+def any_engine(request):
+    """A port whose engine is seen running the title, and one where the runner cannot tell
+    which process that is."""
+    if request.param == "title seen":
+        request.getfixturevalue("engine")
+
+
+@pytest.mark.parametrize("mode", ["launcher_ends", "starts_again"])
+def test_the_run_goes_on_when_the_started_process_ends(launch, any_engine, mode):
+    """A launcher that ends once the engine runs, or an engine that starts itself again and
+    closes the first process: the run ends with the process that runs the title."""
+    code, report = launch(mode)
+    assert (code, report["status"]) == (0, "complete"), report.get("reason")
+    assert [entry["status"] for entry in report["passes"]] == ["complete", "complete"]
+    # The engine ended by itself.
+    assert "ended_with_the_game" not in report["launch"]
+
+
+def test_no_inject_still_follows_the_process_with_the_dll(launch, monkeypatch, tmp_path):
+    """The port loads virage.dll itself, here a small DLL of Windows' own under that name."""
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    shutil.copyfile(system / "version.dll", tmp_path / "tools/virage.dll")
+    monkeypatch.setenv("FAKE_PORT_CALLS", "0")
+    monkeypatch.setenv("FAKE_PORT_LOADS_DLL", "1")
+    monkeypatch.setenv("FAKE_PORT_ENGINE", "loaded_crash")
+    code, report = launch("launcher_ends", "--no-inject")
+    assert (code, report["failure"]["code"]) == (13, "game_exited"), report.get("reason")
+    assert report["failure"]["game_exit_code"] == 7
+    assert report["launch"]["inject"] is False
+    [target] = report["launch"]["inject_targets"]
+    assert target["how"] == "port"
+    assert target["pid"] != report["launch"]["process_tree"][0]["pid"]
+
+
+@pytest.mark.parametrize(
+    ("engine_mode", "game_exit", "number", "name"),
+    [("loaded_crash", 7, 13, "game_exited"), ("dll_invalid", 21, 21, "run_invalid")],
+)
+def test_the_engine_s_exit_code_counts_not_the_launcher_s(
+    launch, monkeypatch, any_engine, engine_mode, game_exit, number, name
+):
+    monkeypatch.setenv("FAKE_PORT_ENGINE", engine_mode)
+    code, report = launch("launcher_ends")
+    assert (code, report["failure"]["code"]) == (number, name), report.get("reason")
+    assert report["failure"]["game_exit_code"] == game_exit
+    assert report["failure"]["pass"] == 2
+
+
+@pytest.mark.parametrize(
+    ("engine_mode", "number"), [("loaded", 0), ("loaded_crash", 13), ("dll_invalid", 21)]
+)
+def test_a_launcher_that_stays_open_does_not_hold_the_run(
+    launch, monkeypatch, engine, engine_mode, number
+):
+    monkeypatch.setattr(record, "LAUNCHER_END_SECONDS", 0.5, raising=False)
+    monkeypatch.setattr(record, "RESTART_SECONDS", 1, raising=False)
+    monkeypatch.setenv("FAKE_PORT_ENGINE", engine_mode)
+    started = time.monotonic()
+    code, report = launch("launcher_stays")
+    assert code == number, report.get("reason")
+    assert time.monotonic() - started < 30
+    if number == 13:
+        assert report["failure"]["game_exit_code"] == 7
+
+
+class GrowingTree:
+    """A port that starts another short process before every look at its tree."""
+
+    def __init__(self, game):
+        self.game = game
+        self.last = 1
+
+    def refresh(self):
+        self.last += 1
+
+    def pids(self):
+        return set(range(1, self.last + 1))
+
+    def live(self):
+        return [{"pid": 1}, {"pid": self.last}] if self.game.running else []
+
+    def last_exit_code(self):
+        return 0
+
+
+@pytest.mark.parametrize(("busy", "status"), [(True, "contaminated"), (False, "complete")])
+def test_short_processes_do_not_hide_the_background_load(tmp_path, monkeypatch, busy, status):
+    """30 samples, each with a new process of the port in it."""
+    (tmp_path / "virage-loaded.txt").touch()
+    monkeypatch.setattr(FakeMonitor, "overloaded", busy)
+    monkeypatch.setattr(FakeMonitor, "exclusions", [])
+
+    class Game:
+        pid = 1
+        running = True
+        polls = 0
+
+        def poll(self):
+            self.polls += 1
+            self.running = self.polls <= 30
+            return None if self.running else 0
+
+    game = Game()
+    begin = time.perf_counter_ns()
+    samples = record.wait_for_session(
+        game,
+        tmp_path,
+        SimpleNamespace(startup_timeout=600, hook_timeout=90),
+        [SimpleNamespace(seconds=10)],
+        FakeMonitor(None, None, None),
+        {},
+        GrowingTree(game),
+    )
+    document = {
+        "valid": True,
+        "run": {"capture_start_qpc_ns": begin, "capture_end_qpc_ns": time.perf_counter_ns()},
+        "notes": [f"pass 1/1 of track sample (track_sha256 {'0' * 64}): sample/route"],
+    }
+    (tmp_path / record.SESSION_DIR).mkdir()
+    (tmp_path / record.SESSION_DIR / "run_01.json").write_text(json.dumps(document))
+    report = {"track": {"sha256": "0" * 64}, "passes": [{"index": 1, "status": "not_run"}]}
+    record.read_documents(tmp_path, report, samples)
+    [entry] = report["passes"]
+    assert entry["status"] == status
+    # run.json says how many samples could be used.
+    assert entry["load_samples"] == {"usable": 0 if busy else 30, "unclear": 30 if busy else 0}
+    # A process that is gone by the next look is no reason to restart the load stream.
+    assert FakeMonitor.exclusions == []
+
+
+def test_load_of_a_new_game_process_is_not_background(tmp_path):
+    """The load stream counts a process the game starts until it restarts without it:
+    a high sample taken meanwhile says nothing about other programs."""
+    (tmp_path / "virage-loaded.txt").touch()
+
+    class Game:
+        pid = 1
+        returncode = 0
+        polls = 0
+
+        def poll(self):
+            self.polls += 1
+            return 0 if self.polls > 6 else None
+
+    class Tree:
+        members = [1]
+
+        def refresh(self):
+            if game.polls >= 3:
+                self.members = [1, 2]
+
+        def pids(self):
+            return set(self.members)
+
+        def live(self):
+            return [{"pid": pid} for pid in self.members if game.polls <= 6]
+
+        def last_exit_code(self):
+            return 0
+
+    class Monitor(FakeMonitor):
+        exclusions = []
+
+        def sample(self, phase, args, wait=None):
+            # The engine starts during the third second and is busy from then on.
+            busy = game.polls >= 3 and not self.exclusions
+            return {"qpc_ns": game.polls, "overloaded": busy}
+
+    game, monitor = Game(), Monitor(None, None, None)
+    samples = record.wait_for_session(
+        game,
+        tmp_path,
+        SimpleNamespace(startup_timeout=600, hook_timeout=90),
+        [SimpleNamespace(seconds=10)],
+        monitor,
+        {},
+        Tree(),
+    )
+    assert monitor.exclusions == [(1, 2)]
+    assert [sample["qpc_ns"] for sample in samples] == [1, 2, 3, 4, 5, 6]
+    # The stream restarts at the second look at the new process.
+    assert [sample["qpc_ns"] for sample in samples if sample["overloaded"]] == [3, 4]
+    assert [sample["qpc_ns"] for sample in samples if sample.get("unclear")] == [3, 4]
 
 
 def test_no_inject_leaves_loading_to_the_port(launch, monkeypatch):
@@ -438,6 +710,32 @@ def test_port_that_loads_the_dll_is_not_injected(launch, monkeypatch):
     code, report = launch("complete")
     assert code == 0, report.get("reason")
     assert calls == [] and report["launch"]["inject"] == "port"
+
+
+def test_inject_early_waits_for_the_mapped_title_only(launch, monkeypatch, engine):
+    """A port that loads no mod: the child gets virage.dll before the title's code runs."""
+    monkeypatch.setattr("virage.record.title_code_running", lambda pid, identity: False)
+    monkeypatch.setattr(
+        "virage.record.title_mapped", lambda pid, identity: pid in engine.children()
+    )
+    code, report = launch("launcher", "--inject-early", "--no-execute")
+    assert (code, report["status"]) == (0, "complete"), report.get("reason")
+    assert engine.calls == engine.children()
+    assert report["launch"]["inject"] == "injected"
+    [command] = launch.commands
+    assert command[1] == "run" and "--execute" not in command
+
+
+@pytest.mark.parametrize("option", [["--no-inject"], ["--mods-dir", "."]])
+def test_inject_early_needs_the_runner_to_inject(launch, option):
+    with pytest.raises(SystemExit):
+        launch("complete", "--inject-early", *option)
+
+
+def test_hook_timeout_is_the_time_a_port_gets_to_load_the_dll(launch):
+    code, report = launch("no_hook", "--hook-timeout", "1")
+    assert report["failure"]["code"] == "hook_not_loaded"
+    assert "after 1 s" in report["reason"]
 
 
 def test_failed_injection_is_hook_not_loaded(launch, monkeypatch):

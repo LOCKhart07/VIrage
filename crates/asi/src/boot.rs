@@ -7,7 +7,7 @@
 //! 1. Build 1.0.2.1 must pass [`crate::image::verify_build`].
 //! 2. If [`BootPatcher::needs_pinned_module`] is true, the DLL must be pinned.
 //! 3. Every site in [`BootPatcher::required_sites`] must lie in `title::TEXT`,
-//!    must not overlap any of BenchFlight's 29 verified sites, and must match
+//!    must not overlap any of BenchFlight's 33 verified sites, and must match
 //!    byte-for-byte in the live image.
 //! 4. Every global in [`BootPatcher::required_globals`] must lie in
 //!    `title::DATA` and be committed and writable.
@@ -441,6 +441,8 @@ enum PrepState {
     Failed(String),
 }
 
+// Short-lived return value, never stored.
+#[allow(clippy::large_enum_variant)]
 enum ClaimStep {
     Claimed(Option<&'static dyn BootPatcher>),
     Settled(PrepareOutcome),
@@ -661,8 +663,8 @@ pub fn prepared() -> Option<Result<PreparedTitle, String>> {
     COORD.prepared()
 }
 
-/// All 29 verified code sites owned by BenchFlight (hooked, called, identity
-/// anchors, settings reader and start-up skip).
+/// All 33 verified code sites owned by BenchFlight (hooked, called, identity
+/// anchors, settings reader, start-up skip and idle camera).
 fn benchflight_sites() -> impl Iterator<Item = CodeSite> {
     [title::COMMIT_RENDERED_FRAME, title::SCR_THREAD_UPDATE_ALL]
         .into_iter()
@@ -670,14 +672,16 @@ fn benchflight_sites() -> impl Iterator<Item = CodeSite> {
         .chain(title::ANCHORS)
         .chain(title::settings::SITES)
         .chain(title::startup::SITES)
+        .chain(title::idle::SITES)
 }
 
-/// All `.data` globals owned/read by BenchFlight (core, settings, start-up).
+/// All `.data` globals owned/read by BenchFlight (core, settings, start-up, idle camera).
 fn benchflight_globals() -> impl Iterator<Item = (usize, usize)> {
     title::DATA_GLOBALS
         .into_iter()
         .chain(title::settings::GLOBALS)
         .chain(title::startup::GLOBALS)
+        .chain(title::idle::GLOBALS)
 }
 
 /// Verifies `image` against build 1.0.2.1 and, if `patcher` is `Some`,
@@ -966,7 +970,7 @@ mod tests {
 
     const PAGE: usize = 0x1000;
     // Unused page-aligned RVAs inside `title::TEXT` and `title::DATA`, well
-    // clear of all 29 BenchFlight sites and all verified `.data` globals.
+    // clear of all 33 BenchFlight sites and all verified `.data` globals.
     const TEST_SITE_A_RVA: usize = 0x0001_0000;
     const TEST_SITE_B_RVA: usize = 0x0002_0000;
     const TEST_GLOBAL_RVA: usize = 0x0680_0000;
@@ -1177,7 +1181,7 @@ mod tests {
 
     #[test]
     fn benchflight_site_count_matches_legal_notice_29() {
-        assert_eq!(benchflight_sites().count(), 29);
+        assert_eq!(benchflight_sites().count(), 33);
     }
 
     #[test]

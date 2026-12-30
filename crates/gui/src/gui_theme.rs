@@ -11,8 +11,8 @@ use std::sync::{Arc, LazyLock};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
-    TextStyle, Ui, Vec2, Visuals, epaint::Shadow,
+    Frame, Margin, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui,
+    Vec2, Visuals, epaint::Shadow,
 };
 
 /// Font family name registered for Segoe UI Semibold (falls back cleanly to regular).
@@ -31,7 +31,6 @@ static FAMILY_BOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name(Arc
 pub struct Palette {
     pub dark: bool,
     pub bg_canvas: Color32,
-    pub bg_header: Color32,
     pub bg_surface: Color32,
     pub bg_surface_alt: Color32,
     pub bg_elevated: Color32,
@@ -76,17 +75,16 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            bg_canvas: Color32::from_rgb(16, 16, 24),
-            bg_header: Color32::from_rgb(19, 19, 29),
-            bg_surface: Color32::from_rgb(23, 23, 34),
-            bg_surface_alt: Color32::from_rgb(30, 30, 44),
-            bg_elevated: Color32::from_rgb(38, 38, 56),
-            bg_console: Color32::from_rgb(11, 11, 17),
-            border_subtle: Color32::from_rgb(42, 43, 60),
-            border_strong: Color32::from_rgb(67, 69, 94),
-            text_primary: Color32::from_rgb(244, 244, 238),
-            text_secondary: Color32::from_rgb(198, 199, 210),
-            text_dim: Color32::from_rgb(162, 164, 178),
+            bg_canvas: Color32::from_rgb(18, 18, 19),
+            bg_surface: Color32::from_rgb(29, 29, 30),
+            bg_surface_alt: Color32::from_rgb(38, 38, 40),
+            bg_elevated: Color32::from_rgb(48, 48, 50),
+            bg_console: Color32::from_rgb(20, 20, 21),
+            border_subtle: Color32::from_rgb(49, 49, 50),
+            border_strong: Color32::from_rgb(80, 80, 82),
+            text_primary: Color32::from_rgb(244, 244, 241),
+            text_secondary: Color32::from_rgb(190, 190, 187),
+            text_dim: Color32::from_rgb(166, 166, 163),
             accent: Color32::from_rgb(224, 240, 80),
             accent_fill: Color32::from_rgb(216, 234, 62),
             accent_fill_hover: Color32::from_rgb(230, 245, 94),
@@ -108,7 +106,7 @@ impl Palette {
             purple: Color32::from_rgb(200, 186, 255),
             purple_soft: Color32::from_rgba_unmultiplied(152, 135, 239, 38),
             purple_border: Color32::from_rgba_unmultiplied(200, 186, 255, 135),
-            on_accent: Color32::from_rgb(16, 16, 24),
+            on_accent: Color32::from_rgb(18, 18, 19),
             on_semantic: Color32::from_rgb(255, 255, 255),
         }
     }
@@ -116,17 +114,16 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             dark: false,
-            bg_canvas: Color32::from_rgb(244, 244, 238),
-            bg_header: Color32::from_rgb(255, 255, 255),
-            bg_surface: Color32::from_rgb(255, 255, 255),
-            bg_surface_alt: Color32::from_rgb(236, 236, 228),
-            bg_elevated: Color32::from_rgb(226, 226, 216),
+            bg_canvas: Color32::from_rgb(234, 234, 231),
+            bg_surface: Color32::from_rgb(250, 250, 249),
+            bg_surface_alt: Color32::from_rgb(239, 239, 237),
+            bg_elevated: Color32::from_rgb(229, 229, 226),
             bg_console: Color32::from_rgb(240, 240, 232),
             border_subtle: Color32::from_rgb(216, 216, 206),
             border_strong: Color32::from_rgb(180, 180, 166),
             text_primary: Color32::from_rgb(20, 20, 29),
-            text_secondary: Color32::from_rgb(60, 61, 74),
-            text_dim: Color32::from_rgb(80, 82, 96),
+            text_secondary: Color32::from_rgb(66, 66, 63),
+            text_dim: Color32::from_rgb(91, 91, 87),
             accent: Color32::from_rgb(62, 78, 0),
             accent_fill: Color32::from_rgb(216, 234, 62),
             accent_fill_hover: Color32::from_rgb(199, 218, 44),
@@ -148,7 +145,7 @@ impl Palette {
             purple: Color32::from_rgb(78, 46, 190),
             purple_soft: Color32::from_rgba_unmultiplied(106, 76, 226, 20),
             purple_border: Color32::from_rgba_unmultiplied(78, 46, 190, 105),
-            on_accent: Color32::from_rgb(16, 16, 24),
+            on_accent: Color32::from_rgb(18, 18, 19),
             on_semantic: Color32::from_rgb(255, 255, 255),
         }
     }
@@ -627,7 +624,7 @@ pub fn paint_brand_emblem(ui: &mut Ui, size: f32, p: &Palette) {
     let painter = ui.painter();
     let cr = CornerRadius::same((size * 0.20).round().clamp(4.0, 10.0) as u8);
 
-    let bg = Color32::from_rgb(16, 16, 24);
+    let bg = Color32::from_rgb(18, 18, 19);
     let border = if p.dark {
         Color32::from_rgb(54, 56, 76)
     } else {
@@ -880,116 +877,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pt(0.50, 0.22), pt(0.50, 0.74)], stroke);
         }
     }
-}
-
-/// Segmented header navigation pill button with custom icon and bottom accent indicator.
-pub fn nav_pill(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, active: bool) -> Response {
-    let font = font_semibold(13.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-    let desired = Vec2::new(galley.size().x + 42.0, 32.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    let (bg, border, fg) = if active {
-        (p.accent_soft, p.accent_border, p.text_primary)
-    } else if resp.hovered() {
-        (p.bg_elevated, p.border_subtle, p.text_primary)
-    } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_secondary)
-    };
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
-    if border != Color32::TRANSPARENT {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-    }
-
-    let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 18.0, rect.center().y),
-        Vec2::splat(15.0),
-    );
-    paint_icon(painter, icon_rect, icon, if active { p.accent } else { fg });
-
-    let text_pos = Pos2::new(rect.left() + 31.0, rect.center().y - galley.size().y * 0.5);
-    painter.galley(text_pos, galley, fg);
-
-    if active {
-        let bar = Rect::from_min_max(
-            Pos2::new(rect.left() + 12.0, rect.bottom() - 2.5),
-            Pos2::new(rect.right() - 12.0, rect.bottom() - 0.5),
-        );
-        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
-    }
-
-    resp
-}
-
-/// Compact segmented `Simple | Advanced` switch for the top header.
-/// Returns `true` if the user toggled modes.
-pub fn mode_toggle(ui: &mut Ui, p: &Palette, advanced: &mut bool) -> bool {
-    let mut changed = false;
-    Frame::new()
-        .fill(p.bg_canvas)
-        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (label, target, tip) in [
-                    (
-                        "Simple",
-                        false,
-                        "Guided 4-step workflow: setup, install, run, and view your latest result",
-                    ),
-                    (
-                        "Advanced",
-                        true,
-                        "Full workspace: multi-port profiles, batch queue, A/B compare, CSV matrix & verifier",
-                    ),
-                ] {
-                    let active = *advanced == target;
-                    let font = font_semibold(12.2);
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
-                    let desired = Vec2::new(galley.size().x + 22.0, 26.0);
-                    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let (bg, fg) = if active {
-                        (p.accent_fill, p.on_accent)
-                    } else if resp.hovered() {
-                        (p.bg_elevated, p.text_primary)
-                    } else {
-                        (Color32::TRANSPARENT, p.text_secondary)
-                    };
-                    if bg != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-                    }
-                    let text_pos = Pos2::new(
-                        rect.center().x - galley.size().x * 0.5,
-                        rect.center().y - galley.size().y * 0.5,
-                    );
-                    ui.painter().galley(text_pos, galley, fg);
-                    if resp.on_hover_text(tip).clicked() && !active {
-                        *advanced = target;
-                        changed = true;
-                    }
-                }
-            });
-        });
-    changed
 }
 
 /// High-prominence filled CTA button with vector icon.
@@ -1388,56 +1275,6 @@ pub fn meter_bar(
     });
 }
 
-/// Clean KPI stat card with optional colored top accent stripe and delta badge.
-pub fn kpi_tile(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    value: &str,
-    sub: &str,
-    accent: Color32,
-    delta_badge: Option<(&str, Tone)>,
-) {
-    let frame_resp = Frame::new()
-        .fill(p.bg_surface)
-        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.horizontal(|ui| {
-                    eyebrow_label(ui, p, label);
-                    if let Some((delta_txt, tone)) = delta_badge {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            pill_badge(ui, p, delta_txt, tone, false);
-                        });
-                    }
-                });
-                ui.label(
-                    RichText::new(value)
-                        .font(font_bold(21.0))
-                        .color(p.text_primary),
-                );
-                ui.label(
-                    RichText::new(sub)
-                        .font(font_regular(11.5))
-                        .color(p.text_secondary),
-                );
-            });
-        });
-
-    // Subtle crisp top accent edge inside the card
-    let r = frame_resp.response.rect;
-    let strip = Rect::from_min_max(
-        Pos2::new(r.left() + 12.0, r.top() + 1.0),
-        Pos2::new(r.right() - 12.0, r.top() + 3.0),
-    );
-    ui.painter()
-        .rect_filled(strip, CornerRadius::same(2), accent);
-}
-
 /// Paints a sleek linear progress bar for active multi-step benchmark series.
 pub fn progress_bar(ui: &mut Ui, p: &Palette, fraction: f32, color: Color32) {
     let avail_w = ui.available_width().max(80.0);
@@ -1622,7 +1459,6 @@ mod tests {
             };
             for (surf_name, surf) in [
                 ("bg_canvas", p.bg_canvas),
-                ("bg_header", p.bg_header),
                 ("bg_surface", p.bg_surface),
                 ("bg_surface_alt", p.bg_surface_alt),
                 ("bg_elevated", p.bg_elevated),

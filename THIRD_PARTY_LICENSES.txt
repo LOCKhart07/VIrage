@@ -18,9 +18,24 @@ MIT, Unicode-3.0, ISC, and BSL-1.0).
 1. Linked Third-Party Crate Inventory
 -------------------------------------
 
+zip 6.0.0 (MIT) - Copyright (c) 2014 Mathijs van de Nes
+tempfile 3.27.0 (MIT) - Copyright (c) 2015 Steven Allen
+fastrand 2.5.0 (Apache-2.0 OR MIT)
+getrandom 0.4.4 (Apache-2.0 OR MIT)
+
+rfd (MIT) - Copyright (c) 2022 Bartłomiej Maryńczak
+
 Apache-2.0:
+  - accesskit_winit 0.29.2
+  - accesskit 0.21.1, accesskit_consumer 0.31.0, accesskit_windows 0.29.2,
+    hashbrown 0.15.5 (also available under MIT)
+  - windows 0.61.3, windows-collections 0.2.0, windows-core 0.61.2,
+    windows-future 0.2.1, windows-implement 0.60.2, windows-interface 0.59.3,
+    windows-link 0.1.3, windows-numerics 0.2.0, windows-result 0.3.4,
+    windows-strings 0.4.2, windows-threading 0.1.0 (also available under MIT)
   - ab_glyph 0.2.33
   - ab_glyph_rasterizer 0.1.10
+  - base64 0.22.1 (Apache-2.0 OR MIT)
   - dpi 0.1.2 (Apache-2.0 AND MIT)
   - glutin 0.32.3
   - glutin_egl_sys 0.7.1
@@ -69,7 +84,7 @@ MIT (including MIT OR Apache-2.0, MIT OR Zlib OR Apache-2.0, Unlicense OR MIT,
     nohash-hasher 0.2.0, num-traits 0.2.19, once_cell 1.21.4,
     parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2,
     pin-project-lite 0.2.19, png 0.18.1, profiling 1.0.18,
-    raw-window-handle 0.6.2, scopeguard 1.2.0, serde_core 1.0.230,
+    raw-window-handle 0.6.2, rfd 0.15.4, scopeguard 1.2.0, serde_core 1.0.230,
     serde_json 1.0.157, serde_spanned 1.1.3, sha2 0.10.9, simd-adler32 0.3.10,
     smallvec 1.16.6, smol_str 0.2.2, stable_deref_trait 1.2.1,
     static_assertions 1.1.0, toml 1.2.3+spec-1.1.0,
@@ -366,3 +381,26 @@ SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
 FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+foldhash 0.1.5 (Zlib)
+---------------------
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.

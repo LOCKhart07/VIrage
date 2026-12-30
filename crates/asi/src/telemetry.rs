@@ -40,7 +40,7 @@ const PROCESS_SOURCE: &str = Platform::HOST.memory_source();
 /// Collects the samples of one run.
 pub struct Sampler {
     adapter: Option<Adapter>,
-    telemetry: Telemetry,
+    pub(crate) telemetry: Telemetry,
     next_t: f64,
 }
 

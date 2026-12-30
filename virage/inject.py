@@ -119,6 +119,12 @@ def pe_identity(data: bytes):
     return stamp, size
 
 
+def _entry_rva(data: bytes):
+    """AddressOfEntryPoint of a PE header that `pe_identity` accepted."""
+    pe = int.from_bytes(data[0x3C:0x40], "little")
+    return int.from_bytes(data[pe + 0x18 + 0x10 : pe + 0x18 + 0x14], "little")
+
+
 class _ThreadEntry(ctypes.Structure):
     _fields_ = [
         ("dwSize", wintypes.DWORD),
@@ -170,6 +176,67 @@ def _thread_rip(kernel32, thread_id):
         return ctypes.c_uint64.from_address(address + _CONTEXT_RIP_OFFSET).value or None
     finally:
         kernel32.CloseHandle(thread)
+
+
+# PAGE_EXECUTE, _READ, _READWRITE and _WRITECOPY.
+_EXECUTABLE = 0x10 | 0x20 | 0x40 | 0x80
+_MEM_COMMIT = 0x1000
+
+
+def title_mapped(pid: int, identity) -> bool:
+    """True once the title's image (its PE identity) is laid out in `pid`, ready to run.
+
+    Looks at the header of every allocation. The page of the entry point must be
+    executable: a port that only reads the game file, or maps it as data, does not count.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    query = kernel32.VirtualQueryEx
+    query.restype = ctypes.c_size_t
+    query.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.POINTER(_Region),
+        ctypes.c_size_t,
+    )
+    kernel32.ReadProcessMemory.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    )
+    process = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)  # query, VM read
+    if not process:
+        return False
+    try:
+        region, entry = _Region(), _Region()
+        page = ctypes.create_string_buffer(0x1000)
+        got = ctypes.c_size_t()
+        address = 0
+        while query(process, address, ctypes.byref(region), ctypes.sizeof(region)):
+            base = region.BaseAddress or 0
+            if (
+                region.State == _MEM_COMMIT
+                and base == region.AllocationBase
+                and kernel32.ReadProcessMemory(process, base, page, 0x1000, ctypes.byref(got))
+                and page.raw[:2] == b"MZ"
+                and pe_identity(page.raw[: got.value]) == identity
+                and query(
+                    process,
+                    base + _entry_rva(page.raw),
+                    ctypes.byref(entry),
+                    ctypes.sizeof(entry),
+                )
+                and entry.State == _MEM_COMMIT
+                and entry.Protect & _EXECUTABLE
+            ):
+                return True
+            address = base + region.RegionSize
+        return False
+    finally:
+        kernel32.CloseHandle(process)
 
 
 def title_code_running(pid: int, identity) -> bool:

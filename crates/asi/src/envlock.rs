@@ -172,6 +172,11 @@ pub trait EnvAccess {
     /// `(manager, mode)` of the depth-of-field manager, if it exists.
     fn dof_mode(&self) -> Option<(usize, i32)>;
     fn set_dof_mode(&self, manager: usize, mode: i32) -> bool;
+    /// Sets the title's time without input to 0, so its idle camera stays
+    /// away; `true` if that camera shows now (`title::idle`).
+    fn reset_idle_timer(&self) -> bool {
+        false
+    }
     /// Sets optional per-frame pedestrian / vehicle density multipliers.
     fn set_density_this_frame(&self, _ped: Option<f32>, _veh: Option<f32>) -> bool {
         false
@@ -439,6 +444,8 @@ pub(crate) mod tests {
         pub dof: Cell<Option<(usize, i32)>>,
         pub calls: RefCell<Vec<&'static str>>,
         pub density_calls: RefCell<Vec<(Option<f32>, Option<f32>)>>,
+        /// The idle camera shows for this many more ticks.
+        pub idle_camera: Cell<u32>,
     }
 
     impl FakeEnv {
@@ -447,7 +454,7 @@ pub(crate) mod tests {
                 clock: Cell::new((21, 47, 13)),
                 script_paused: Cell::new(0),
                 time_changed: Cell::new(0),
-                types: ["extrasunny", "am_clear", "clouds", "rain", "am_fog"]
+                types: ["extrasunny", "am_clear", "clouds", "rain", "am_fog", "sunny"]
                     .iter()
                     .map(|n| joaat_lower(n))
                     .collect(),
@@ -456,11 +463,17 @@ pub(crate) mod tests {
                 dof: Cell::new(Some((0x7FF0_0000_1000, 2))),
                 calls: RefCell::new(Vec::new()),
                 density_calls: RefCell::new(Vec::new()),
+                idle_camera: Cell::new(0),
             }
         }
     }
 
     impl EnvAccess for FakeEnv {
+        fn reset_idle_timer(&self) -> bool {
+            let left = self.idle_camera.get();
+            self.idle_camera.set(left.saturating_sub(1));
+            left > 0
+        }
         fn clock(&self) -> (i32, i32, i32) {
             self.clock.get()
         }

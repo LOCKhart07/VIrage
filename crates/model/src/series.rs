@@ -265,6 +265,11 @@ fn s(doc: &Value, ptr: &str) -> String {
         .to_owned()
 }
 
+pub(crate) fn warnings_for_caps(sum:&mut Value) {
+    let msg=format!("Possible FPS limit {} fps. Performance may be capped.",sum["suspected_fps_caps"]);
+    if let Some(w)=sum["warnings"].as_array_mut(){w.push(json!(msg));}
+}
+
 /// Builds `series_summary.json` from `(file name, run document)` pairs.
 /// A prewarm run (`"is_warmup_run": true`) is listed under `prewarm` and is
 /// never part of the runs, aggregates or warnings.
@@ -498,6 +503,14 @@ pub fn series_summary(runs: &[(String, Value)], runs_planned: u32, notes: Vec<St
         "notes": notes,
         "integrity": { "runs": hashes, "summary_sha256": "" },
     });
+    let modes:std::collections::BTreeSet<_>=valid.iter().map(|d|d["native_mode"].as_str().unwrap_or("standard_or_unknown")).collect();
+    if modes.iter().any(|mode|*mode!="standard_or_unknown"){doc["native_modes"]=json!(modes);}
+    // Keep old summaries reproducible. Older captures gain diagnostics when rendered.
+    let caps:std::collections::BTreeSet<_>=valid.iter().filter(|d| !d["suspected_fps_cap"].is_null()).filter_map(|d|crate::report::suspected_cap(d)).collect();
+    if !caps.is_empty() {
+        doc["suspected_fps_caps"]=json!(caps);
+        warnings_for_caps(&mut doc);
+    }
     crate::privacy::redact_json(&mut doc);
     doc["integrity"]["summary_sha256"] = json!(summary_sha256(&doc));
     doc
@@ -677,7 +690,11 @@ pub fn compare_sides(a: &Value, b: &Value, names: (&str, &str)) -> Value {
     };
     let intro_a = intro_list(a);
     let intro_b = intro_list(b);
+    let capped = |sum:&Value| sum["suspected_fps_caps"].as_array().is_some_and(|c|!c.is_empty());
     let mut comparability_issues = Vec::new();
+    let mode_mismatch=a["native_modes"]!=b["native_modes"] || a["native_modes"].as_array().is_some_and(|v|v.len()>1);
+    if mode_mismatch {comparability_issues.push("different_native_modes".into());}
+    if capped(a) || capped(b) {comparability_issues.push("possible_fps_limit".to_owned());}
     if route_mismatch {
         comparability_issues.push("different_route".to_owned());
     }
@@ -748,6 +765,10 @@ pub fn compare_sides(a: &Value, b: &Value, names: (&str, &str)) -> Value {
         })
     };
     let mut notes = Vec::new();
+    for (side,sum) in [(names.0,a),(names.1,b)] {
+        if capped(sum) { notes.push(format!("{side}: possible FPS limit. This comparison may be measuring the limit.")); }
+    }
+    if mode_mismatch {notes.push("Different native modes or an unrecorded launch mode. Check the original profiles.".into());}
     if !has_enough {
         notes.push(format!(
             "no verdict: {} has {} and {} has {} valid run(s); the noise between runs needs at least {MIN_RUNS_FOR_VERDICT} per side",
@@ -1316,5 +1337,17 @@ mod tests {
         assert_eq!(c["comparability_issues"], json!(["story_intro_running"]));
         assert_eq!(c["metrics"]["avg_fps"]["beyond_noise"], Value::Null);
         assert!(compare_txt(&c).contains("no verdict (not comparable)"));
+    }
+}
+
+#[test]
+fn cap_on_either_or_both_sides_prevents_a_verdict(){
+    let plain=series_summary(&[],0,vec![]);
+    let mut capped=plain.clone();
+    capped["suspected_fps_caps"]=json!([30]);
+    for (a,b) in [(&plain,&capped),(&capped,&plain),(&capped,&capped)] {
+        let c=compare_sides(a,b,("A","B"));
+        assert_eq!(c["comparable"],false);
+        assert!(c["comparability_issues"].as_array().unwrap().contains(&json!("possible_fps_limit")));
     }
 }

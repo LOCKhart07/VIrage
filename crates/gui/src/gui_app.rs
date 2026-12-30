@@ -6,6 +6,14 @@
 //! `unsafe` code, zero bundled third-party fonts, and reads no foreign process,
 //! window, or account names.
 
+mod library;
+mod manager;
+mod picker;
+mod wordmark;
+mod workspace;
+use workspace::Workspace;
+
+use picker::{Field as PathField, PathPicker};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,24 +21,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    Ui, Vec2,
+};
 use virage_model::config::{OverlayMode, local_absolute_dir};
 use virage_model::report::utc_iso8601;
 use virage_model::route::{FlightRoute, SHIPPED_ROUTES};
 use virage_model::settings::{self, Preset};
 use virage_sys::background::HostSampler;
-use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
-    Ui, Vec2,
-};
 
 use crate::app_state::{GuiConfig, PortProfile, RunMode, RunSettings};
 use crate::gui_theme::{
     Icon, Palette, Tone, apply_theme, build_app_icon, callout_frame, card_frame, console_frame,
     danger_button, empty_state, eyebrow_label, field_label, font_bold, font_mono, font_regular,
-    font_semibold, hairline, help_tip, icon_button, install_system_fonts, kpi_tile, link_pill,
-    meter_bar, mini_icon_button, mode_toggle, nav_pill, paint_brand_emblem, paint_icon,
-    pill_badge, primary_button, progress_bar, secondary_button, section_header, status_dot,
-    step_badge, well_frame,
+    font_semibold, hairline, help_tip, icon_button, install_system_fonts, link_pill, meter_bar,
+    mini_icon_button, paint_brand_emblem, paint_icon, pill_badge, primary_button, progress_bar,
+    secondary_button, section_header, step_badge, well_frame,
 };
 use crate::installer::{
     check_target_safe, find_source_asi, install_mod, list_ini_backups, restore_latest_ini_backup,
@@ -39,7 +46,7 @@ use crate::installer::{
 use crate::orchestrator::{SeriesRunner, build_launch_plan};
 use crate::results::{
     ComparisonPreview, ReportOutcome, SeriesRow, compare_selected_settings,
-    generate_report_for_folders, inspect_series_folder, scan_results_dir, verify_folder_detail,
+    generate_report_for_folders, scan_results_dir, verify_folder_detail,
 };
 use crate::{CheckIdleArgs, IdleReading, evaluate_idle};
 
@@ -53,7 +60,9 @@ const URL_ENZO: &str = "https://github.com/enzofrnt";
 const URL_SCRIPTHOOK_VI: &str = "https://hexm.net/";
 const URL_GTAVI_BENCH: &str = "https://github.com/Kiloutre/GTAVI-Bench";
 
+const URL_FREY: &str = "https://github.com/freyandere";
 const ALLOWED_EXTERNAL_URLS: &[&str] = &[
+    URL_FREY,
     URL_FLUXER,
     URL_VIRAGE_REPO,
     URL_VIRAGE_ISSUES,
@@ -70,6 +79,9 @@ enum Tab {
     Profiles,
     Benchmark,
     Results,
+    Detail,
+    Compare,
+    Reports,
     About,
 }
 
@@ -237,7 +249,6 @@ impl Drop for LiveIdleMonitor {
 
 type PendingResult<T> = Arc<Mutex<Option<T>>>;
 type VerifyOutcome = (String, Result<(String, bool), String>);
-type AddFolderOutcome = (PathBuf, Option<SeriesRow>);
 
 #[derive(Clone, Debug)]
 struct MatrixRow {
@@ -264,6 +275,7 @@ struct PlanCacheKey {
 struct CompanionApp {
     config_path: PathBuf,
     config: GuiConfig,
+    picker: PathPicker,
     applied_dark_mode: Option<bool>,
     window_fitted_to_screen: bool,
     tab: Tab,
@@ -307,8 +319,8 @@ struct CompanionApp {
     cached_csv_matrix: Option<CachedCsvMatrix>,
     comparison_dirty: bool,
     // Non-blocking background tasks so heavy I/O never stalls the UI thread.
-    pending_scan: Option<PendingResult<(PathBuf, Vec<SeriesRow>)>>,
-    pending_add: Option<PendingResult<AddFolderOutcome>>,
+    pending_scan: Option<PendingResult<library::Library>>,
+    workspace: Workspace,
     pending_report: Option<PendingResult<Result<ReportOutcome, String>>>,
     pending_verify: Option<PendingResult<VerifyOutcome>>,
     // Close confirmation modal when a benchmark series or queue is running.
@@ -320,9 +332,11 @@ impl CompanionApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
         let sys_root = system_root_dir();
         install_system_fonts(&cc.egui_ctx, &sys_root)?;
-        let config_path = GuiConfig::default_path();
+        Self::load_workspace(&cc.egui_ctx, GuiConfig::default_path())
+    }
+    fn load_workspace(ctx: &egui::Context, config_path: PathBuf) -> Result<Self, String> {
         let (config, load_warn) = GuiConfig::load(&config_path);
-        apply_theme(&cc.egui_ctx, config.dark_mode);
+        apply_theme(ctx, config.dark_mode);
 
         let runner_dir = config_path
             .parent()
@@ -397,12 +411,14 @@ impl CompanionApp {
             cached_csv_matrix: None,
             comparison_dirty: false,
             pending_scan: None,
-            pending_add: None,
+            workspace: Workspace::default(),
             pending_report: None,
             pending_verify: None,
+            picker: PathPicker::default(),
             confirm_close_modal: false,
             allow_close_while_running: false,
         };
+        app.workspace.builds.insert(app.config.selected_profile);
         app.start_results_scan();
         Ok(app)
     }
@@ -410,6 +426,7 @@ impl CompanionApp {
     fn set_ok(&mut self, msg: impl Into<String>) {
         self.status_line = msg.into();
         self.status_is_error = false;
+        self.workspace.toast = Some(std::time::Instant::now());
     }
 
     fn set_err(&mut self, msg: impl Into<String>) {
@@ -437,50 +454,58 @@ impl CompanionApp {
     }
 
     fn start_results_scan(&mut self) {
-        if self.pending_scan.is_some() {
+        if self.pending_scan.is_some()
+            || self.queue_running
+            || self.runner.as_ref().is_some_and(SeriesRunner::is_running)
+        {
+            self.workspace.rescan = true;
             return;
         }
-        let root = self.config.effective_results_root();
-        let slot: PendingResult<(PathBuf, Vec<SeriesRow>)> = Arc::new(Mutex::new(None));
-        let slot_bg = Arc::clone(&slot);
-        let root_bg = root.clone();
+        self.workspace.rescan = false;
+        let cfg = self.config.clone();
+        let added = self.workspace.external.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let bg = Arc::clone(&slot);
         thread::spawn(move || {
-            let rows = scan_results_dir(&root_bg);
-            if let Ok(mut guard) = slot_bg.lock() {
-                *guard = Some((root_bg, rows));
+            let lib = library::discover(&cfg, &added);
+            if let Ok(mut guard) = bg.lock() {
+                *guard = Some(lib);
             }
         });
         self.pending_scan = Some(slot);
     }
 
     fn poll_background_tasks(&mut self) {
-        let scan_ready = self
+        let ready = self
             .pending_scan
             .as_ref()
-            .and_then(|slot| slot.lock().ok()?.take());
-        if let Some((root, mut rows)) = scan_ready {
+            .and_then(|s| s.lock().ok()?.take());
+        if let Some(mut lib) = ready {
             self.pending_scan = None;
-            let prev_selected: Vec<PathBuf> = self
+            let selected: std::collections::BTreeSet<_> = self
                 .results
                 .iter()
                 .filter(|r| r.selected)
                 .map(|r| r.dir.clone())
                 .collect();
-            for row in &mut rows {
-                if prev_selected.contains(&row.dir) {
-                    row.selected = true;
-                }
+            for row in &mut lib.rows {
+                row.selected = selected.contains(&row.dir);
             }
-            let count = rows.len();
-            self.results = rows;
+            if let Some(reference) = self.results.iter().find(|r|r.selected) {
+                lib.rows.sort_by_key(|r| r.dir!=reference.dir);
+            }
+            self.results = std::mem::take(&mut lib.rows);
+            self.workspace.lib = lib;
             self.comparison_dirty = true;
-            self.set_ok(format!(
-                "Scanned {}: {count} series folder{}",
-                root.display(),
-                if count == 1 { "" } else { "s" }
-            ));
         }
-
+        // Avoid verifying all stored CSV files between queued measurements.
+        if self.workspace.rescan
+            && self.pending_scan.is_none()
+            && !self.queue_running
+            && !self.runner.as_ref().is_some_and(SeriesRunner::is_running)
+        {
+            self.start_results_scan();
+        }
         let report_ready = self
             .pending_report
             .as_ref()
@@ -490,6 +515,7 @@ impl CompanionApp {
             match outcome {
                 Ok(outcome) => {
                     self.last_report_path = Some(outcome.out_path.clone());
+                    self.start_results_scan();
                     let msg = format!(
                         "Report ready: {} ({}/{} verified, {} series issue(s))",
                         outcome.out_path.display(),
@@ -525,27 +551,6 @@ impl CompanionApp {
                     }
                 }
                 Err(e) => self.set_err(e),
-            }
-        }
-
-        let add_ready = self
-            .pending_add
-            .as_ref()
-            .and_then(|slot| slot.lock().ok()?.take());
-        if let Some((path, maybe_row)) = add_ready {
-            self.pending_add = None;
-            if let Some(mut row) = maybe_row {
-                row.selected = true;
-                if let Some(existing) = self.results.iter_mut().find(|r| r.dir == row.dir) {
-                    *existing = row;
-                } else {
-                    self.results.insert(0, row);
-                }
-                self.comparison_dirty = true;
-                self.external_folder_input.clear();
-                self.set_ok(format!("Added {}", path.display()));
-            } else {
-                self.set_err(format!("No run documents found in {}", path.display()));
             }
         }
     }
@@ -639,17 +644,33 @@ impl CompanionApp {
         let out = if dirs.len() == 1 {
             dirs[0].join("report.html")
         } else {
-            self.config
-                .effective_results_root()
-                .join(format!("ab_report_{}.html", Self::timestamp_slug()))
+            let primary = self.config.effective_results_root();
+            let root = if primary.is_dir() {
+                primary
+            } else {
+                dirs[0].clone()
+            };
+            root.join(format!(
+                "ab_report_{}_{}.html",
+                Self::timestamp_slug(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos()
+            ))
         };
         match verified_local_path(&out) {
             Ok(safe_out) => {
-                let slot: PendingResult<Result<ReportOutcome, String>> =
-                    Arc::new(Mutex::new(None));
+                let slot: PendingResult<Result<ReportOutcome, String>> = Arc::new(Mutex::new(None));
                 let slot_bg = Arc::clone(&slot);
                 thread::spawn(move || {
-                    let res = generate_report_for_folders(&dirs, &safe_out);
+                    let res = if safe_out.symlink_metadata().is_ok()
+                        && library::Saved::from_path(safe_out.clone(), "").is_none()
+                    {
+                        Err("A different file already uses this report name. Keep it safe by renaming it before exporting.".into())
+                    } else {
+                        generate_report_for_folders(&dirs, &safe_out)
+                    };
                     if let Ok(mut guard) = slot_bg.lock() {
                         *guard = Some(res);
                     }
@@ -717,9 +738,9 @@ impl CompanionApp {
         }
     }
 
-    /// Builds a purely lexical preview output path for launch-plan validation
-    /// (zero filesystem `exists()` probes so it is safe to cache without disk I/O).
-    fn lexical_preview_dir_for(&self, profile: &PortProfile) -> Result<PathBuf, String> {
+    /// Recheck the executable on path edits and again at launch in case it moved.
+    fn preview_dir_for(&self, profile: &PortProfile) -> Result<PathBuf, String> {
+        check_port_file(&profile.port_exe)?;
         let root = self.config.effective_results_root_for(Some(profile));
         let abs_root = std::path::absolute(&root)
             .map_err(|e| format!("cannot resolve results folder {}: {e}", root.display()))?;
@@ -737,7 +758,7 @@ impl CompanionApp {
         }
         self.cached_plan_steps = match &key.profile {
             Some(profile) => self
-                .lexical_preview_dir_for(profile)
+                .preview_dir_for(profile)
                 .and_then(|dir| build_launch_plan(profile, &key.settings, &dir))
                 .map(|steps| steps.into_iter().map(|s| s.label).collect()),
             None => Err("no active profile selected".to_owned()),
@@ -791,8 +812,8 @@ impl CompanionApp {
             return;
         };
         let settings = self.config.settings.clone();
-        // Validate eagerly against a lexical preview path (no disk I/O).
-        let preview_dir = match self.lexical_preview_dir_for(&profile) {
+        // Reject a missing port before adding a job to the queue.
+        let preview_dir = match self.preview_dir_for(&profile) {
             Ok(d) => d,
             Err(e) => {
                 self.set_err(format!("Cannot queue job: {e}"));
@@ -828,6 +849,7 @@ impl CompanionApp {
         settings: &RunSettings,
         job_id: Option<u64>,
     ) -> Result<(), String> {
+        check_port_file(&profile.port_exe)?;
         let dir = self.make_series_dir_for(profile, settings)?;
         let steps = build_launch_plan(profile, settings, &dir)?;
         let count = steps.len();
@@ -911,7 +933,10 @@ impl CompanionApp {
                 job.note = "Cancelled by user".to_owned();
             } else if finished_ok {
                 job.status = QueueStatus::Done;
-                job.note = "Completed OK".to_owned();
+                job.note = snap
+                    .as_ref()
+                    .and_then(|s| s.screenshot_warning.clone())
+                    .unwrap_or_else(|| "Completed OK".to_owned());
             } else {
                 job.status = QueueStatus::Failed;
                 job.note = "Finished with errors".to_owned();
@@ -939,1059 +964,29 @@ impl CompanionApp {
         }
     }
 
-    fn ui_header(&mut self, ctx: &egui::Context, ui: &mut Ui, p: &Palette) {
-        let avail_w = ui.available_width();
-        let compact = avail_w < 1380.0;
-        let two_row = self.config.advanced_mode && avail_w < 1240.0;
-        let mut clicked_url: Option<&'static str> = None;
-        let mut open_about = false;
-
-        let render_brand = |ui: &mut Ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                paint_brand_emblem(ui, 30.0, p);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new("VI").font(font_bold(17.5)).color(p.accent));
-                    ui.label(
-                        RichText::new("rage")
-                            .font(font_bold(17.5))
-                            .color(p.text_primary),
-                    );
-                });
-                pill_badge(
-                    ui,
-                    p,
-                    concat!("v", env!("CARGO_PKG_VERSION")),
-                    Tone::Neutral,
-                    false,
-                );
-            });
-        };
-
-        let render_nav = |tab: &mut Tab, ui: &mut Ui| {
-            Frame::new()
-                .fill(p.bg_canvas)
-                .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let lbl_profiles = if compact {
-                            "Profiles"
-                        } else {
-                            "Profiles & Install"
-                        };
-                        let lbl_bench = if compact {
-                            "Benchmark"
-                        } else {
-                            "Benchmark & Run"
-                        };
-                        let lbl_results = if compact { "Results" } else { "Results & A/B" };
-                        let lbl_about = if compact { "About" } else { "About & Credits" };
-
-                        if nav_pill(ui, p, Icon::Sliders, lbl_profiles, *tab == Tab::Profiles)
-                            .clicked()
-                        {
-                            *tab = Tab::Profiles;
-                        }
-                        if nav_pill(ui, p, Icon::Gauge, lbl_bench, *tab == Tab::Benchmark).clicked()
-                        {
-                            *tab = Tab::Benchmark;
-                        }
-                        if nav_pill(ui, p, Icon::Chart, lbl_results, *tab == Tab::Results).clicked()
-                        {
-                            *tab = Tab::Results;
-                        }
-                        if nav_pill(ui, p, Icon::Info, lbl_about, *tab == Tab::About).clicked() {
-                            *tab = Tab::About;
-                        }
-                    });
-                });
-        };
-
-        let mut want_save = false;
-        let mut toggle_theme = false;
-        let mut mode_changed = false;
-
-        let render_right_utils = |dirty: bool,
-                                  dark_mode: bool,
-                                  advanced_mode: bool,
-                                  clicked_url: &mut Option<&'static str>,
-                                  want_save: &mut bool,
-                                  toggle_theme: &mut bool,
-                                  open_about: &mut bool,
-                                  ui: &mut Ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-
-                let theme_icon = if dark_mode { Icon::Sun } else { Icon::Moon };
-                let theme_tip = if dark_mode {
-                    "Switch to Light Theme"
-                } else {
-                    "Switch to Dark Theme"
-                };
-                if icon_button(ui, p, theme_icon, theme_tip) {
-                    *toggle_theme = true;
-                }
-
-                if !advanced_mode && icon_button(ui, p, Icon::Info, "About & Credits") {
-                    *open_about = true;
-                }
-
-                if dirty {
-                    if primary_button(ui, p, "Save *", Some(Icon::Save), true, false, 32.0) {
-                        *want_save = true;
-                    }
-                } else if secondary_button(ui, p, "Saved", Some(Icon::Check), true, 32.0) {
-                    *want_save = true;
-                }
-
-                if link_pill(
-                    ui,
-                    p,
-                    "GitHub",
-                    Icon::Repo,
-                    Tone::Accent,
-                    "Open VIrage × BenchFlight repository on GitHub",
-                ) {
-                    *clicked_url = Some(URL_VIRAGE_REPO);
-                }
-
-                if link_pill(
-                    ui,
-                    p,
-                    "Fluxer",
-                    Icon::Community,
-                    Tone::Purple,
-                    "Open FiXaFAiL Support & Community on Fluxer",
-                ) {
-                    *clicked_url = Some(URL_FLUXER);
-                }
-            });
-        };
-
-        if two_row {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    render_brand(ui);
-                    mode_changed |= mode_toggle(ui, p, &mut self.config.advanced_mode);
-                    render_right_utils(
-                        self.dirty,
-                        self.config.dark_mode,
-                        self.config.advanced_mode,
-                        &mut clicked_url,
-                        &mut want_save,
-                        &mut toggle_theme,
-                        &mut open_about,
-                        ui,
-                    );
-                });
-                if self.config.advanced_mode {
-                    ui.horizontal(|ui| {
-                        render_nav(&mut self.tab, ui);
-                    });
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                render_brand(ui);
-                mode_changed |= mode_toggle(ui, p, &mut self.config.advanced_mode);
-                if self.config.advanced_mode {
-                    ui.add_space(if compact { 2.0 } else { 6.0 });
-                    render_nav(&mut self.tab, ui);
-                }
-                render_right_utils(
-                    self.dirty,
-                    self.config.dark_mode,
-                    self.config.advanced_mode,
-                    &mut clicked_url,
-                    &mut want_save,
-                    &mut toggle_theme,
-                    &mut open_about,
-                    ui,
-                );
-            });
-        }
-
-        if open_about {
-            self.config.advanced_mode = true;
-            self.tab = Tab::About;
-            self.dirty = true;
-        }
-        if mode_changed {
-            self.dirty = true;
-        }
-        if toggle_theme {
-            self.config.dark_mode = !self.config.dark_mode;
-            apply_theme(ctx, self.config.dark_mode);
-            self.applied_dark_mode = Some(self.config.dark_mode);
-            self.dirty = true;
-        }
-        if want_save {
-            self.save_config();
-        }
-        if let Some(url) = clicked_url {
-            self.open_link(url);
-        }
-    }
-
-    /// Guided 4-step default experience (`Simple` mode): lets a player go from
-    /// fresh port setup to a verified `report.html` on one calm, focused page.
-    fn ui_simple_view(&mut self, ui: &mut Ui, p: &Palette) {
-        let is_running = self.runner.as_ref().is_some_and(SeriesRunner::is_running);
-        let queue_busy = self.queue_running || self.queue_waiting_idle;
-
-        // Evaluate current host idle readiness from the background 1 Hz sampler.
-        let idle_args = self.idle_args();
-        let latest_idle = self.idle_monitor.latest();
-        let (idle_waiting, host_is_busy, host_badge_label, host_badge_tone) = if is_running {
-            (false, false, "Benchmark Running", Tone::Accent)
-        } else {
-            match &latest_idle {
-                Some(Ok(sample)) => {
-                    let (ok, _) = evaluate_idle(sample, &idle_args);
-                    if ok {
-                        (false, false, "Host Ready", Tone::Success)
-                    } else {
-                        (false, true, "Host Busy", Tone::Warning)
-                    }
-                }
-                Some(Err(_)) => (false, false, "Host Telemetry N/A", Tone::Neutral),
-                None => (true, true, "Sampling Host...", Tone::Neutral),
-            }
-        };
-
-        // Refresh cached plan & target safety only when inputs changed.
-        self.refresh_plan_cache_if_needed();
-        let (mods_snapshot, game_snapshot, exe_filled) = self
-            .config
-            .active_profile()
-            .map(|pr| {
-                (
-                    pr.mods_dir.clone(),
-                    pr.game_dir.clone(),
-                    !pr.port_exe.trim().is_empty(),
-                )
-            })
-            .unwrap_or_default();
-        self.refresh_target_cache_if_needed(&mods_snapshot, &game_snapshot);
-
-        let setup_ready = exe_filled && self.cached_target_safety.is_ok();
-        let asi_installed = self.cached_target_asi_installed;
-        let plan_ready = self.cached_plan_steps.is_ok();
-        let has_result = !self.results.is_empty();
-
-        // Compact intro header row
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new("Quick Benchmark")
-                        .font(font_bold(18.0))
-                        .color(p.text_primary),
-                );
-                ui.label(
-                    RichText::new(
-                        "Set your port paths, install the mod, launch a verified series, and inspect the result.",
-                    )
-                    .font(font_regular(12.5))
-                    .color(p.text_secondary),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                help_tip(
-                    ui,
-                    p,
-                    "Host Idle Check",
-                    "VIrage monitors background CPU/GPU load before launching so heavy updates or renders do not skew your FPS numbers. You can tune thresholds in Advanced mode.",
-                );
-                pill_badge(ui, p, host_badge_label, host_badge_tone, is_running);
-            });
-        });
-
-        ui.add_space(12.0);
-
-        let mut profile_changed = false;
-        let mut settings_changed = false;
-        let mut switch_to_advanced_tab: Option<Tab> = None;
-
-        // STEP 1 · Setup
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                step_badge(ui, p, 1, !setup_ready);
-                ui.label(
-                    RichText::new("Setup Port")
-                        .font(font_semibold(14.5))
-                        .color(p.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if setup_ready {
-                        pill_badge(ui, p, "Ready", Tone::Success, false);
-                    } else {
-                        pill_badge(ui, p, "Paths Needed", Tone::Warning, false);
-                    }
-                });
-            });
-            ui.add_space(10.0);
-
-            if self.config.profiles.len() > 1 {
-                let active_name = self
-                    .config
-                    .active_profile()
-                    .map_or_else(|| "(none)".to_owned(), |pr| pr.name.clone());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    field_label(ui, p, "Profile");
-                    egui::ComboBox::from_id_salt("simple_profile_select")
-                        .selected_text(&active_name)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for idx in 0..self.config.profiles.len() {
-                                let label = self.config.profiles[idx].name.clone();
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.selected_profile,
-                                        idx,
-                                        label,
-                                    )
-                                    .changed()
-                                {
-                                    profile_changed = true;
-                                }
-                            }
-                        });
-                });
-                ui.add_space(8.0);
-            }
-
-            let avail_w = ui.available_width();
-            let prof = self.config.active_profile_mut();
-
-            if avail_w >= 620.0 {
-                let half = ((avail_w - 14.0) * 0.5).max(200.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(half, 0.0),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            field_label(ui, p, "Port Executable (.exe)");
-                            if ui
-                                .add_sized(
-                                    [half, 30.0],
-                                    egui::TextEdit::singleline(&mut prof.port_exe)
-                                        .vertical_align(egui::Align::Center)
-                                        .hint_text(r"D:\Ports\Victory\Victory.exe")
-                                        .font(font_mono(12.2)),
-                                )
-                                .changed()
-                            {
-                                profile_changed = true;
-                            }
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(half, 0.0),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            field_label(ui, p, "Port Mods Folder");
-                            if ui
-                                .add_sized(
-                                    [half, 30.0],
-                                    egui::TextEdit::singleline(&mut prof.mods_dir)
-                                        .vertical_align(egui::Align::Center)
-                                        .hint_text(r"D:\Ports\Victory\mods")
-                                        .font(font_mono(12.2)),
-                                )
-                                .changed()
-                            {
-                                profile_changed = true;
-                            }
-                        },
-                    );
-                });
-            } else {
-                field_label(ui, p, "Port Executable (.exe)");
-                if ui
-                    .add_sized(
-                        [avail_w, 30.0],
-                        egui::TextEdit::singleline(&mut prof.port_exe)
-                            .vertical_align(egui::Align::Center)
-                            .hint_text(r"D:\Ports\Victory\Victory.exe")
-                            .font(font_mono(12.2)),
-                    )
-                    .changed()
-                {
-                    profile_changed = true;
-                }
-                ui.add_space(6.0);
-                field_label(ui, p, "Port Mods Folder");
-                if ui
-                    .add_sized(
-                        [avail_w, 30.0],
-                        egui::TextEdit::singleline(&mut prof.mods_dir)
-                            .vertical_align(egui::Align::Center)
-                            .hint_text(r"D:\Ports\Victory\mods")
-                            .font(font_mono(12.2)),
-                    )
-                    .changed()
-                {
-                    profile_changed = true;
-                }
-            }
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                field_label(ui, p, "Read-Only Game Folder (Optional Guard)");
-                help_tip(
-                    ui,
-                    p,
-                    "Read-Only Game Folder Guard",
-                    "Set your original game directory here to ensure VIrage never writes or deletes any file inside it. All mod files stay isolated in your port's mods folder.",
-                );
-            });
-            if ui
-                .add_sized(
-                    [avail_w, 28.0],
-                    egui::TextEdit::singleline(&mut prof.game_dir)
-                        .vertical_align(egui::Align::Center)
-                        .hint_text(r"Optional: protected game install directory (never written to)")
-                        .font(font_mono(12.0)),
-                )
-                .changed()
-            {
-                profile_changed = true;
-            }
-
-            if let Err(why) = &self.cached_target_safety {
-                ui.add_space(8.0);
-                callout_frame(p, Tone::Warning).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                        paint_icon(ui.painter(), ir, Icon::Alert, p.amber);
-                        ui.label(
-                            RichText::new(format!("Mods folder check: {why}"))
-                                .font(font_regular(12.0))
-                                .color(p.amber),
-                        );
-                    });
-                });
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // STEP 2 · Install
-        let mods_path = PathBuf::from(mods_snapshot.trim());
-        let game_opt =
-            (!game_snapshot.trim().is_empty()).then(|| PathBuf::from(game_snapshot.trim()));
-        let can_install = self.cached_target_safety.is_ok();
-        let mut do_install = false;
-        let mut do_uninstall = false;
-
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                step_badge(ui, p, 2, setup_ready && !asi_installed);
-                ui.label(
-                    RichText::new("Install Mod")
-                        .font(font_semibold(14.5))
-                        .color(p.text_primary),
-                );
-                help_tip(
-                    ui,
-                    p,
-                    "Non-Destructive Mod Install",
-                    "Copies VIrage.asi, shipped routes, and VIrage.ini into your port's mods folder while backing up any pre-existing INI first. Older BenchFlight.asi / BenchFlight.ini installs are migrated automatically. Uninstall restores your backup and preserves results.",
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if asi_installed {
-                        pill_badge(ui, p, "Installed", Tone::Success, false);
-                    } else if self.cached_source_asi_exists {
-                        pill_badge(ui, p, "Not Installed", Tone::Neutral, false);
-                    } else {
-                        pill_badge(ui, p, "ASI Not Found", Tone::Warning, false);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                let install_lbl = if asi_installed {
-                    "Update Mod & Routes"
-                } else {
-                    "Install Mod & Routes"
-                };
-                if !asi_installed {
-                    if primary_button(
-                        ui,
-                        p,
-                        install_lbl,
-                        Some(Icon::Check),
-                        can_install && self.cached_source_asi_exists,
-                        false,
-                        34.0,
-                    ) {
-                        do_install = true;
-                    }
-                } else if secondary_button(
-                    ui,
-                    p,
-                    install_lbl,
-                    Some(Icon::Refresh),
-                    can_install && self.cached_source_asi_exists,
-                    34.0,
-                ) {
-                    do_install = true;
-                }
-
-                if danger_button(
-                    ui,
-                    p,
-                    "Uninstall",
-                    Some(Icon::Trash),
-                    can_install && asi_installed,
-                    false,
-                    34.0,
-                ) {
-                    do_uninstall = true;
-                }
-
-                if !self.cached_source_asi_exists {
-                    ui.label(
-                        RichText::new(
-                            "Place VIrage.asi next to VIrage-App.exe or configure its path in Advanced -> Profiles.",
-                        )
-                        .font(font_regular(11.8))
-                        .color(p.text_dim),
-                    );
-                } else if let Some(last_line) = self.install_log.last() {
-                    let col = if last_line.contains("ERROR") {
-                        p.rose
-                    } else {
-                        p.text_dim
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(last_line).font(font_mono(11.5)).color(col),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(last_line);
-                }
-            });
-        });
-
-        ui.add_space(12.0);
-
-        // STEP 3 · Run Benchmark
-        let mut do_run = false;
-        let mut do_cancel = false;
-
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                step_badge(ui, p, 3, setup_ready && asi_installed && !is_running);
-                ui.label(
-                    RichText::new("Run Benchmark")
-                        .font(font_semibold(14.5))
-                        .color(p.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Ok(steps) = &self.cached_plan_steps {
-                        pill_badge(
-                            ui,
-                            p,
-                            &format!(
-                                "{} step{}",
-                                steps.len(),
-                                if steps.len() == 1 { "" } else { "s" }
-                            ),
-                            Tone::Neutral,
-                            false,
-                        );
-                    }
-                });
-            });
-            ui.add_space(10.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(14.0, 8.0);
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.spacing_mut().interact_size.y = RUN_ROW_CONTROL_H;
-                    label_row(ui, |ui| field_label(ui, p, "Route"));
-                    egui::ComboBox::from_id_salt("simple_route_select")
-                        .selected_text(&self.config.settings.route)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for meta in &self.route_meta {
-                                let desc = format!(
-                                    "{}  ({}, {:.0}s)",
-                                    meta.file, meta.mode, meta.duration_s
-                                );
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.settings.route,
-                                        meta.rel_path.clone(),
-                                        desc,
-                                    )
-                                    .changed()
-                                {
-                                    settings_changed = true;
-                                }
-                            }
-                        });
-                });
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.spacing_mut().interact_size.y = RUN_ROW_CONTROL_H;
-                    label_row(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        field_label(ui, p, "Settings Preset");
-                        help_tip(
-                            ui,
-                            p,
-                            "Settings Seal Preset",
-                            "VIrage never modifies your in-game graphics settings. Selecting a preset only tells the verifier which reference settings to check for the comparability seal.",
-                        );
-                    });
-                    egui::ComboBox::from_id_salt("simple_preset_select")
-                        .selected_text(self.config.settings.preset.key())
-                        .width(165.0)
-                        .show_ui(ui, |ui| {
-                            for pr in Preset::ALL {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.settings.preset,
-                                        pr,
-                                        pr.key(),
-                                    )
-                                    .changed()
-                                {
-                                    settings_changed = true;
-                                }
-                            }
-                        });
-                });
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    label_row(ui, |ui| field_label(ui, p, "Measured Runs"));
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(0.0, RUN_ROW_CONTROL_H),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        settings_changed |= ui
-                            .add_sized(
-                                [48.0, RUN_ROW_CONTROL_H],
-                                egui::DragValue::new(&mut self.config.settings.measured_runs)
-                                    .range(1..=100),
-                            )
-                            .changed();
-                        settings_changed |= ui
-                            .checkbox(&mut self.config.settings.prewarm_first, "Prewarm first")
-                            .changed();
-                        help_tip(
-                            ui,
-                            p,
-                            "Why Prewarm First?",
-                            "Flies the route once before timing starts so shaders and streaming caches warm up. Prewarm is stored separately and never enters your measured FPS averages.",
-                        );
-                        },
-                    );
-                });
-            });
-
-            if let Some(meta) = self
-                .route_meta
-                .iter()
-                .find(|m| m.rel_path == self.config.settings.route)
-            {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    pill_badge(ui, p, &meta.mode, Tone::Accent, false);
-                    if meta.duration_s > 0.0 {
-                        pill_badge(
-                            ui,
-                            p,
-                            &format!("{:.0}s", meta.duration_s),
-                            Tone::Neutral,
-                            false,
-                        );
-                    }
-                    if meta.speed_kmh > 0.0 {
-                        pill_badge(
-                            ui,
-                            p,
-                            &format!("{:.0} km/h", meta.speed_kmh),
-                            Tone::Neutral,
-                            false,
-                        );
-                    }
-                    if let Some(w) = &meta.weather {
-                        pill_badge(ui, p, w, Tone::Purple, false);
-                    }
-                    if let Some((hh, mm)) = meta.time_of_day {
-                        pill_badge(
-                            ui,
-                            p,
-                            &format!("{hh:02}:{mm:02}"),
-                            Tone::Neutral,
-                            false,
-                        );
-                    }
-                });
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                if primary_button(
-                    ui,
-                    p,
-                    "Run Benchmark",
-                    Some(Icon::Play),
-                    !is_running && !queue_busy && plan_ready,
-                    false,
-                    40.0,
-                ) {
-                    do_run = true;
-                }
-                if (is_running || queue_busy)
-                    && danger_button(ui, p, "Stop", Some(Icon::Stop), true, true, 40.0)
-                {
-                    do_cancel = true;
-                }
-                if let Err(why) = &self.cached_plan_steps {
-                    ui.label(
-                        RichText::new(why)
-                            .font(font_regular(12.0))
-                            .color(p.amber),
-                    );
-                }
-            });
-
-            // Live run progress inline while executing or right after finishing
-            if let Some(r) = &self.runner {
-                let snap = r.snapshot();
-                ui.add_space(10.0);
-                let (state_lbl, state_tone, bar_col) = if snap.running {
-                    ("RUNNING", Tone::Accent, p.accent)
-                } else if snap.cancelled {
-                    ("CANCELLED", Tone::Warning, p.amber)
-                } else if snap.finished_ok == Some(true) {
-                    ("FINISHED OK", Tone::Success, p.emerald)
-                } else {
-                    ("ERROR", Tone::Danger, p.rose)
-                };
-                ui.horizontal(|ui| {
-                    pill_badge(ui, p, state_lbl, state_tone, snap.running);
-                    ui.label(
-                        RichText::new(format!(
-                            "Step {} of {}",
-                            snap.current_step, snap.total_steps
-                        ))
-                        .font(font_semibold(12.2))
-                        .color(p.text_primary),
-                    );
-                    if let Some(last) = snap.log.last() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(last)
-                                    .font(font_mono(11.5))
-                                    .color(p.text_dim),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(last);
-                    }
-                });
-                ui.add_space(5.0);
-                let frac = if snap.total_steps > 0 {
-                    (snap.current_step as f32) / (snap.total_steps as f32)
-                } else {
-                    0.0
-                };
-                progress_bar(ui, p, frac, bar_col);
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // STEP 4 · Latest Result
-        let latest_row = self.results.first().cloned();
-        let report_busy = self.pending_report.is_some();
-        let scan_busy = self.pending_scan.is_some();
-        let mut do_open_report: Option<PathBuf> = None;
-        let mut do_open_folder: Option<PathBuf> = None;
-        let mut do_scan = false;
-
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                step_badge(ui, p, 4, has_result);
-                ui.label(
-                    RichText::new("Latest Result")
-                        .font(font_semibold(14.5))
-                        .color(p.text_primary),
-                );
-                help_tip(
-                    ui,
-                    p,
-                    "Understanding Your Numbers",
-                    "Avg FPS measures overall speed. 1% Low is the average of the slowest 1% of frames (stutter indicator). P99 Frame Time is the 99th-percentile frame duration in milliseconds (lower is smoother).",
-                );
-                if let Some(row) = &latest_row {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (verdict_txt, verdict_tone) = if row.all_passed {
-                            (
-                                format!("PASS {}/{}", row.verified_runs, row.total_runs),
-                                Tone::Success,
-                            )
-                        } else {
-                            (
-                                format!("FAIL {}/{}", row.verified_runs, row.total_runs),
-                                Tone::Danger,
-                            )
-                        };
-                        pill_badge(ui, p, &verdict_txt, verdict_tone, false);
-                        if !row.route.is_empty() {
-                            pill_badge(ui, p, &row.route, Tone::Neutral, false);
-                        }
-                    });
-                }
-            });
-            ui.add_space(10.0);
-
-            if let Some(row) = &latest_row {
-                ui.label(
-                    RichText::new(&row.name)
-                        .font(font_mono(12.0))
-                        .color(p.text_secondary),
-                );
-                ui.add_space(8.0);
-
-                let avg_str = row
-                    .avg_fps
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} FPS"));
-                let low1_str = row
-                    .low_1pct_fps
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} FPS"));
-                let p99_str = row
-                    .p99_ms
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} ms"));
-                let seal_str = if row.seal.is_empty() {
-                    "—".to_owned()
-                } else {
-                    row.seal.clone()
-                };
-                let runs_sub = format!("{} valid / {} measured", row.valid_runs, row.measured_runs);
-
-                let avail_w = ui.available_width();
-                let gap = 10.0;
-                let render_tile = |ui: &mut Ui, idx: usize, w: f32| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(w, 0.0),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| match idx {
-                            0 => kpi_tile(ui, p, "Avg FPS", &avg_str, &runs_sub, p.accent, None),
-                            1 => kpi_tile(
-                                ui,
-                                p,
-                                "1% Low",
-                                &low1_str,
-                                "Slowest 1% frames",
-                                p.emerald,
-                                None,
-                            ),
-                            2 => kpi_tile(
-                                ui,
-                                p,
-                                "P99 Frame Time",
-                                &p99_str,
-                                "Lower is smoother",
-                                p.amber,
-                                None,
-                            ),
-                            _ => {
-                                let ups_sub = format!("Upscaler files loaded: {}", row.upscalers);
-                                kpi_tile(
-                                    ui,
-                                    p,
-                                    "Settings Seal",
-                                    &seal_str,
-                                    &ups_sub,
-                                    p.purple,
-                                    None,
-                                );
-                            }
-                        },
-                    );
-                };
-
-                if avail_w >= 680.0 {
-                    let col_w = ((avail_w - gap * 3.0) * 0.25).max(140.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for idx in 0..4 {
-                            render_tile(ui, idx, col_w);
-                        }
-                    });
-                } else {
-                    let col_w = ((avail_w - gap) * 0.5).max(150.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        render_tile(ui, 0, col_w);
-                        render_tile(ui, 1, col_w);
-                    });
-                    ui.add_space(gap);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        render_tile(ui, 2, col_w);
-                        render_tile(ui, 3, col_w);
-                    });
-                }
-
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    if primary_button(
-                        ui,
-                        p,
-                        if report_busy {
-                            "Building report.html..."
-                        } else {
-                            "Open report.html"
-                        },
-                        Some(Icon::Report),
-                        !report_busy,
-                        false,
-                        34.0,
-                    ) {
-                        do_open_report = Some(row.dir.clone());
-                    }
-                    if secondary_button(ui, p, "Open Folder", Some(Icon::Folder), true, 34.0) {
-                        do_open_folder = Some(row.dir.clone());
-                    }
-                    if secondary_button(
-                        ui,
-                        p,
-                        if scan_busy { "Scanning..." } else { "Refresh" },
-                        Some(Icon::Refresh),
-                        !scan_busy,
-                        34.0,
-                    ) {
-                        do_scan = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_button(
-                            ui,
-                            p,
-                            "Compare A/B, Queue & CSV ->",
-                            Some(Icon::Chart),
-                            true,
-                            34.0,
-                        ) {
-                            switch_to_advanced_tab = Some(Tab::Results);
-                        }
-                    });
-                });
-            } else {
-                empty_state(
-                    ui,
-                    p,
-                    Icon::Chart,
-                    "No benchmark results yet",
-                    "Complete Steps 1–3 above, or click Scan Results to inspect existing folders.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    if secondary_button(
-                        ui,
-                        p,
-                        if scan_busy {
-                            "Scanning..."
-                        } else {
-                            "Scan Results"
-                        },
-                        Some(Icon::Refresh),
-                        !scan_busy,
-                        32.0,
-                    ) {
-                        do_scan = true;
-                    }
-                    if secondary_button(
-                        ui,
-                        p,
-                        "Open Advanced Workspace ->",
-                        Some(Icon::Sliders),
-                        true,
-                        32.0,
-                    ) {
-                        switch_to_advanced_tab = Some(Tab::Benchmark);
-                    }
-                });
-            }
-        });
-
-        // Apply deferred actions cleanly outside layout closures.
-        if profile_changed {
-            self.dirty = true;
-            self.cached_target_dirty = true;
-            self.cached_plan_key = None;
-        }
-        if settings_changed {
-            self.dirty = true;
-            self.cached_plan_key = None;
-        }
-        if do_install {
-            self.install_active_profile(&mods_path, game_opt.as_deref());
-        }
-        if do_uninstall {
-            self.uninstall_active_profile(&mods_path, game_opt.as_deref());
-        }
-        if do_run {
-            self.start_single_benchmark_series(host_is_busy, idle_waiting);
-        }
-        if do_cancel {
-            self.cancel_active_run_or_queue(is_running);
-        }
-        if let Some(dir) = do_open_report {
-            self.start_report_for_dirs(vec![dir]);
-        }
-        if let Some(dir) = do_open_folder
-            && let Err(e) = open_in_explorer(&dir)
-        {
-            self.set_err(e);
-        }
-        if do_scan {
-            self.set_ok("Scanning results folder in background...");
-            self.start_results_scan();
-        }
-        if let Some(target_tab) = switch_to_advanced_tab {
-            self.config.advanced_mode = true;
-            self.tab = target_tab;
-            self.dirty = true;
-        }
-    }
-
     fn ui_profiles_tab(&mut self, ui: &mut Ui, p: &Palette) {
+        if ui.available_width() < 880. {
+            let name = self
+                .config
+                .active_profile()
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            egui::ComboBox::from_id_salt("build_for_settings")
+                .width(ui.available_width() - 18.)
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    for (i, p) in self.config.profiles.iter().enumerate() {
+                        self.dirty |= ui
+                            .selectable_value(&mut self.config.selected_profile, i, &p.name)
+                            .changed();
+                    }
+                });
+            self.ui_profiles_right(ui, p);
+            ui.collapsing("Manage builds and mod source", |ui| {
+                self.ui_profiles_left(ui, p)
+            });
+            return;
+        }
         two_col_responsive(
             ui,
             self,
@@ -2004,12 +999,12 @@ impl CompanionApp {
 
     fn ui_profiles_left(&mut self, ui: &mut Ui, p: &Palette) {
         let mut changed = false;
-        // Card 1: Port Profiles List
+        // Card 1: Saved builds List
         card_frame(p).show(ui, |ui| {
             section_header(
                 ui,
                 p,
-                "Port Profiles",
+                "Saved builds",
                 Some("Manage executables & isolated mods folders"),
                 |ui| {
                     pill_badge(
@@ -2024,7 +1019,7 @@ impl CompanionApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if primary_button(ui, p, "New Profile", Some(Icon::Plus), true, false, 30.0) {
+                if primary_button(ui, p, "Add a build", Some(Icon::Plus), true, false, 30.0) {
                     let n = self.config.profiles.len() + 1;
                     self.config.profiles.push(PortProfile {
                         name: format!("Port {n}"),
@@ -2056,106 +1051,103 @@ impl CompanionApp {
 
             let viewport_h = (ui.ctx().content_rect().height() - 120.0).max(320.0);
             let list_h = (viewport_h * 0.40).clamp(180.0, 360.0);
-            egui::ScrollArea::vertical()
-                .id_salt("profiles_list")
-                .max_height(list_h)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for idx in 0..self.config.profiles.len() {
-                        let selected = idx == self.config.selected_profile;
-                        let prof = &self.config.profiles[idx];
-                        let ready =
-                            !prof.port_exe.trim().is_empty() && !prof.mods_dir.trim().is_empty();
-                        let exe_hint = Path::new(prof.port_exe.trim())
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("No executable set");
+            list_scroll("profiles_list", list_h).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for idx in 0..self.config.profiles.len() {
+                    let selected = idx == self.config.selected_profile;
+                    let prof = &self.config.profiles[idx];
+                    let ready = crate::orchestrator::is_port_exe(&prof.port_exe)
+                        && !prof.mods_dir.trim().is_empty();
+                    let exe_hint = Path::new(prof.port_exe.trim())
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("No executable set");
 
-                        let bg = if selected {
-                            p.accent_soft
-                        } else {
-                            p.bg_surface_alt
-                        };
-                        let border = if selected {
-                            p.accent_border
-                        } else {
-                            p.border_subtle
-                        };
+                    let bg = if selected {
+                        p.accent_soft
+                    } else {
+                        p.bg_surface_alt
+                    };
+                    let border = if selected {
+                        p.accent_border
+                    } else {
+                        p.border_subtle
+                    };
 
-                        let resp = Frame::new()
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::symmetric(12, 9))
-                            .show(ui, |ui| {
-                                let card_w = ui.available_width();
-                                ui.set_min_width(card_w);
-                                let text_max_w = (card_w - 86.0).max(80.0);
-                                ui.horizontal(|ui| {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(text_max_w, 0.0),
-                                        egui::Layout::top_down(egui::Align::LEFT),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&prof.name)
-                                                        .font(font_semibold(13.5))
-                                                        .color(p.text_primary),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(exe_hint)
-                                                        .font(font_mono(11.5))
-                                                        .color(p.text_secondary),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            pill_badge(
-                                                ui,
-                                                p,
-                                                if ready { "Ready" } else { "Setup" },
-                                                if ready { Tone::Success } else { Tone::Warning },
-                                                true,
-                                            );
-                                        },
-                                    );
-                                });
-                            })
-                            .response;
+                    let resp = Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            let card_w = ui.available_width();
+                            ui.set_min_width(card_w);
+                            let text_max_w = (card_w - 86.0).max(80.0);
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_max_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&prof.name)
+                                                    .font(font_semibold(13.5))
+                                                    .color(p.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(exe_hint)
+                                                    .font(font_mono(11.5))
+                                                    .color(p.text_secondary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        pill_badge(
+                                            ui,
+                                            p,
+                                            if ready { "Ready" } else { "Setup" },
+                                            if ready { Tone::Success } else { Tone::Warning },
+                                            true,
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response;
 
-                        if selected {
-                            let r = resp.rect;
-                            let bar = Rect::from_min_max(
-                                Pos2::new(r.left() + 1.0, r.top() + 8.0),
-                                Pos2::new(r.left() + 4.0, r.bottom() - 8.0),
-                            );
-                            ui.painter()
-                                .rect_filled(bar, CornerRadius::same(2), p.accent);
-                        }
-
-                        let click = ui.interact(
-                            resp.rect,
-                            ui.make_persistent_id(("profile_card", idx)),
-                            Sense::click(),
+                    if selected {
+                        let r = resp.rect;
+                        let bar = Rect::from_min_max(
+                            Pos2::new(r.left() + 1.0, r.top() + 8.0),
+                            Pos2::new(r.left() + 4.0, r.bottom() - 8.0),
                         );
-                        if click.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if click.clicked() {
-                            self.config.selected_profile = idx;
-                            changed = true;
-                        }
+                        ui.painter()
+                            .rect_filled(bar, CornerRadius::same(2), p.accent);
                     }
-                });
+
+                    let click = ui.interact(
+                        resp.rect,
+                        ui.make_persistent_id(("profile_card", idx)),
+                        Sense::click(),
+                    );
+                    if click.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if click.clicked() {
+                        self.config.selected_profile = idx;
+                        changed = true;
+                    }
+                }
+            });
         });
 
         ui.add_space(12.0);
@@ -2165,7 +1157,7 @@ impl CompanionApp {
             section_header(
                 ui,
                 p,
-                "Packaged Mod Source",
+                "Source mod",
                 Some("Auto-detected VIrage.asi beside this runner"),
                 |ui| {
                     pill_badge(
@@ -2185,15 +1177,14 @@ impl CompanionApp {
                     );
                 },
             );
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.source_asi_path)
-                        .vertical_align(egui::Align::Center)
-                        .hint_text(r"Path to packaged VIrage.asi")
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
+            if self.picker.edit(
+                ui,
+                p,
+                PathField::Source,
+                &mut self.source_asi_path,
+                "Choose or paste the path to VIrage.asi",
+                ui.available_width(),
+            ) {
                 let trimmed = self.source_asi_path.trim();
                 self.cached_source_asi_exists = !trimmed.is_empty() && Path::new(trimmed).is_file();
             }
@@ -2211,8 +1202,8 @@ impl CompanionApp {
                         section_header(
                             ui,
                             p,
-                            "Selected Profile Configuration",
-                            Some("Portable per-port paths; zero modifications to game folders"),
+                            "Build setup",
+                            Some("Browse for the files and folders this build uses."),
                             |_| {},
                         );
 
@@ -2238,24 +1229,38 @@ impl CompanionApp {
                             c
                         };
 
-                        changed |= form_field(ui, "Profile Name", "e.g. Victory Build #42", &mut prof.name, false);
-                        changed |= form_field(
-                            ui,
-                            "Port Executable",
-                            r"D:\Ports\Victory\Victory.exe",
-                            &mut prof.port_exe,
-                            true,
+                        changed |= form_field(ui, "Build name", "e.g. Victory Build #42", &mut prof.name, false);
+                        field_label(ui, p, "Port executable (.exe)");
+                        changed |= self.picker.edit(
+                            ui, p, PathField::Port, &mut prof.port_exe, "Choose or paste a port .exe", field_w,
                         );
-                        changed |= form_field(
-                            ui,
-                            "Port Mods Folder",
-                            r"D:\Ports\Victory\mods",
-                            &mut prof.mods_dir,
-                            true,
+                        ui.add_space(6.0);
+                        field_label(ui, p, "Mods folder");
+                        changed |= self.picker.edit(
+                            ui, p, PathField::Mods, &mut prof.mods_dir, "Choose or paste a mods folder", field_w,
                         );
+                        ui.add_space(6.0);
+                        use crate::app_state::LaunchMode;
+                        ui.horizontal_wrapped(|ui|{
+                            field_label(ui,p,"Launch mode");
+                            egui::ComboBox::from_id_salt("launch_contract").selected_text(prof.launch_mode.title()).show_ui(ui,|ui|{
+                                for mode in [LaunchMode::Port,LaunchMode::Hustler,LaunchMode::Clancy,LaunchMode::NativeLocal] {
+                                    changed |= ui.selectable_value(&mut prof.launch_mode,mode,mode.title()).changed();
+                                }
+                            });
+                        });
+                        if prof.launch_mode!=LaunchMode::Port {
+                            ui.colored_label(p.amber,"Experimental · Select the built executable. No launcher arguments are added.");
+                        }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            field_label(ui, p, "Read-Only Game Folder (Safety Guard)");
+                            let game_needed = prof.launch_mode.game_var().is_some() ||
+                                (prof.launch_mode==LaunchMode::Port && crate::orchestrator::is_title_runner(Path::new(prof.port_exe.trim())));
+                            field_label(
+                                ui,
+                                p,
+                                if game_needed { "Game folder (required)" } else { "Game folder (optional, read-only)" },
+                            );
                             help_tip(
                                 ui,
                                 p,
@@ -2263,18 +1268,9 @@ impl CompanionApp {
                                 "Optional safety guardrail: set your actual game directory here so VIrage strictly refuses to ever write or delete any file inside it. All mod files stay isolated inside the port's mods folder.",
                             );
                         });
-                        if ui
-                            .add_sized(
-                                [field_w, 30.0],
-                                egui::TextEdit::singleline(&mut prof.game_dir)
-                                    .vertical_align(egui::Align::Center)
-                                    .hint_text(r"Optional: protected game install directory (never written to)")
-                                    .font(font_mono(12.5)),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                        changed |= self.picker.edit(
+                            ui, p, PathField::Game, &mut prof.game_dir, if prof.launch_mode==LaunchMode::Port {game_folder_hint(&prof.port_exe)} else {"Game assets (read-only)"}, field_w,
+                        );
                         ui.add_space(6.0);
 
                         // Put Extra Launch Args + Default Label side-by-side when wide enough
@@ -2286,7 +1282,7 @@ impl CompanionApp {
                                     Vec2::new(half, 0.0),
                                     egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
-                                        field_label(ui, p, "Extra Launch Arguments");
+                                        field_label(ui, p, "Extra launch arguments");
                                         if ui
                                             .add_sized(
                                                 [half, 30.0],
@@ -2305,7 +1301,7 @@ impl CompanionApp {
                                     Vec2::new(half, 0.0),
                                     egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
-                                        field_label(ui, p, "Default Run Label");
+                                        field_label(ui, p, "Result label");
                                         if ui
                                             .add_sized(
                                                 [half, 30.0],
@@ -2324,14 +1320,14 @@ impl CompanionApp {
                         } else {
                             changed |= form_field(
                                 ui,
-                                "Extra Launch Arguments",
+                                "Extra launch arguments",
                                 "Optional flags (quotes supported)",
                                 &mut prof.extra_args,
                                 true,
                             );
                             changed |= form_field(
                                 ui,
-                                "Default Run Label",
+                                "Result label",
                                 "e.g. victory-dx12",
                                 &mut prof.label,
                                 true,
@@ -2355,8 +1351,8 @@ impl CompanionApp {
                     section_header(
                         ui,
                         p,
-                        "Non-Destructive Mod Deployment",
-                        Some("Atomic writes with automatic original VIrage.ini backup"),
+                        "Install VIrage",
+                        Some("Your existing VIrage.ini is backed up automatically."),
                         |ui| {
                             help_tip(
                                 ui,
@@ -2386,12 +1382,13 @@ impl CompanionApp {
                         Ok(()) => (
                             Tone::Success,
                             Icon::ShieldCheck,
-                            "Target safety check passed — outside read-only game directory".to_owned(),
+                            "Mods folder checked. Ready to install.".to_owned(),
                         ),
+                        Err(_) if mods_dir_snapshot.trim().is_empty() => (Tone::Neutral,Icon::Folder,"Choose a mods folder to enable installation.".into()),
                         Err(why) => (
                             Tone::Danger,
                             Icon::Alert,
-                            format!("Target safety check blocked: {why}"),
+                            format!("Check the mods folder. {why}"),
                         ),
                     };
                     let (sfg, _, _) = safety_tone.colors(p);
@@ -2412,7 +1409,7 @@ impl CompanionApp {
 
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                        let can_install = self.cached_target_safety.is_ok();
+                        let can_install = self.cached_target_safety.is_ok() && self.cached_source_asi_exists;
                         if primary_button(
                             ui,
                             p,
@@ -2466,9 +1463,7 @@ impl CompanionApp {
                         eyebrow_label(ui, p, "Deployment Activity Log");
                         ui.add_space(3.0);
                         console_frame(p).show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("install_log")
-                                .max_height(140.0)
+                            list_scroll("install_log", 140.0)
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
@@ -2489,18 +1484,6 @@ impl CompanionApp {
         }
     }
 
-    fn ui_benchmark_tab(&mut self, ui: &mut Ui, p: &Palette) {
-        let is_running = self.runner.as_ref().is_some_and(SeriesRunner::is_running);
-        two_col_responsive(
-            ui,
-            self,
-            0.53,
-            900.0,
-            |this, ui| this.ui_benchmark_left(ui, p),
-            |this, ui| this.ui_benchmark_right(ui, p, is_running),
-        );
-    }
-
     fn ui_benchmark_left(&mut self, ui: &mut Ui, p: &Palette) {
         let mut changed = false;
         let mut jump_to_profiles = false;
@@ -2509,10 +1492,10 @@ impl CompanionApp {
                     section_header(
                         ui,
                         p,
-                        "Series Configuration",
-                        Some("Target profile, benchmark route, and repeatability controls"),
+                        "What is tested",
+                        Some("Use a custom route or change how the test repeats."),
                         |ui| {
-                            if secondary_button(ui, p, "Edit Profile", Some(Icon::Sliders), true, 26.0)
+                            if secondary_button(ui, p, "Edit build", Some(Icon::Sliders), true, 26.0)
                             {
                                 jump_to_profiles = true;
                             }
@@ -2524,14 +1507,14 @@ impl CompanionApp {
                         .active_profile()
                         .map_or_else(|| "(none)".to_owned(), |pr| pr.name.clone());
                     let inner_w = ui.available_width();
-                    let combo_w = (inner_w - 165.0).clamp(180.0, 440.0);
+                    let combo_w = (inner_w - 184.0).clamp(165.0, 440.0);
 
                     egui::Grid::new("bench_settings_grid")
                         .num_columns(2)
                         .spacing([14.0, 10.0])
                         .min_col_width(135.0)
                         .show(ui, |ui| {
-                            field_label(ui, p, "Active Profile");
+                            field_label(ui, p, "Active build");
                             egui::ComboBox::from_id_salt("bench_profile_select")
                                 .selected_text(&active_name)
                                 .width(combo_w)
@@ -2552,9 +1535,10 @@ impl CompanionApp {
                                 });
                             ui.end_row();
 
-                            field_label(ui, p, "Benchmark Route");
+                            field_label(ui, p, "Route");
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0;
+                                if self.config.settings.preset.is_portwatch() { ui.disable(); }
                                 egui::ComboBox::from_id_salt("route_select")
                                     .selected_text(&self.config.settings.route)
                                     .width(combo_w)
@@ -2623,35 +1607,33 @@ impl CompanionApp {
 
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                field_label(ui, p, "Settings Seal Preset");
+                                field_label(ui, p, "Settings preset");
                                 help_tip(
                                     ui,
                                     p,
-                                    "Settings Seal Preset",
-                                    "VIrage never changes your in-game graphics settings. Selecting a preset only tells the verifier which reference settings to check against when stamping the comparability seal.",
+                                    "Settings preset",
+                                    "VIrage never changes your in-game graphics settings. PortWatch also selects the reference track, prewarm and run count.",
                                 );
                             });
                             egui::ComboBox::from_id_salt("preset_select")
-                                .selected_text(self.config.settings.preset.key())
+                                .selected_text(self.config.settings.preset.display_name())
                                 .width(combo_w.min(240.0))
                                 .show_ui(ui, |ui| {
                                     for pr in Preset::ALL {
                                         if ui
-                                            .selectable_value(
-                                                &mut self.config.settings.preset,
-                                                pr,
-                                                pr.key(),
-                                            )
-                                            .changed()
+                                            .selectable_label(self.config.settings.preset == pr, pr.display_name())
+                                            .clicked()
                                         {
+                                            self.config.settings.select_preset(pr);
                                             changed = true;
                                         }
                                     }
                                 });
                             ui.end_row();
 
-                            field_label(ui, p, "Measured Runs");
+                            field_label(ui, p, "Measured runs");
                             ui.horizontal_wrapped(|ui| {
+                                if self.config.settings.preset.is_portwatch() { ui.disable(); }
                                 changed |= ui
                                     .add(
                                         egui::DragValue::new(&mut self.config.settings.measured_runs)
@@ -2674,7 +1656,7 @@ impl CompanionApp {
                             });
                             ui.end_row();
 
-                            field_label(ui, p, "Cooldown Pause (s)");
+                            field_label(ui, p, "Pause (seconds)");
                             ui.horizontal_wrapped(|ui| {
                                 changed |= ui
                                     .add(
@@ -2719,15 +1701,14 @@ impl CompanionApp {
                                     ui,
                                     p,
                                     "Post-Run Verification Snapshots",
-                                    "After timing finishes (never during measurement), captures fixed-angle proof screenshots via Windows DWM so anyone inspecting report.html can confirm both runs rendered the exact same scene.",
+                                    "After timing finishes (never during measurement), captures fixed-angle proof screenshots at client resolution for the offline report. Keep the port's own stats overlay on and the game in front.",
                                 );
                             });
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.config.settings.proof_screenshots,
-                                    "Post-run verification snapshots (non-invasive, no DXGI hook)",
-                                )
-                                .changed();
+                            let optional = !self.config.settings.preset.is_portwatch();
+                            changed |= ui.add_enabled(optional, egui::Checkbox::new(
+                                &mut self.config.settings.proof_screenshots,
+                                "Full-size PNGs after measurement (foreground game only)",
+                            )).changed();
                             ui.end_row();
 
                             ui.horizontal(|ui| {
@@ -2777,11 +1758,12 @@ impl CompanionApp {
                         });
 
                     ui.add_space(10.0);
+                    portwatch_checklist(ui, self.config.settings.preset, p);
                     callout_frame(p, Tone::Neutral).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
                             RichText::new(
-                                "Read-only settings seal: VIrage never mutates in-game graphics settings; presets only verify comparability.",
+                                "Read-only settings seal: VIrage never mutates in-game graphics settings; the seal checks comparability.",
                             )
                             .font(font_regular(11.8))
                             .color(p.text_secondary),
@@ -2793,10 +1775,11 @@ impl CompanionApp {
 
         // LEFT CARD 2: Process Orchestration Mode (Selectable Option Cards)
         card_frame(p).show(ui, |ui| {
+                    if self.config.settings.preset.is_portwatch() { ui.disable(); }
                     section_header(
                         ui,
                         p,
-                        "Process Orchestration Mode",
+                        "Game start",
                         Some("Choose how the runner manages game process boundaries"),
                         |ui| {
                             help_tip(
@@ -2934,7 +1917,7 @@ impl CompanionApp {
                     section_header(
                         ui,
                         p,
-                        "Host Telemetry",
+                        "Background load",
                         Some("Numbers-only PDH check · zero process names read"),
                         |ui| {
                             help_tip(
@@ -3133,13 +2116,11 @@ impl CompanionApp {
 
         // RIGHT CARD 2: Launch Plan & Hero Controls (cached; zero per-frame disk I/O)
         self.refresh_plan_cache_if_needed();
-        let plan_ready = self.cached_plan_steps.is_ok();
-        let queue_busy = self.queue_running || self.queue_waiting_idle;
         card_frame(p).show(ui, |ui| {
             section_header(
                 ui,
                 p,
-                "Launch Plan & Controls",
+                "What will run",
                 Some("Exact process sequence executed on start"),
                 |ui| {
                     if let Ok(steps) = &self.cached_plan_steps {
@@ -3162,26 +2143,23 @@ impl CompanionApp {
                 Ok(steps) => {
                     well_frame(p).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        egui::ScrollArea::vertical()
-                            .id_salt("launch_plan_scroll")
-                            .max_height(180.0)
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                for (i, label) in steps.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        step_badge(ui, p, i + 1, false);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(label)
-                                                    .font(font_mono(12.0))
-                                                    .color(p.text_primary),
-                                            )
-                                            .truncate(),
+                        list_scroll("launch_plan_scroll", 180.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for (i, label) in steps.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    step_badge(ui, p, i + 1, false);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label)
+                                                .font(font_mono(12.0))
+                                                .color(p.text_primary),
                                         )
-                                        .on_hover_text(label);
-                                    });
-                                }
-                            });
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(label);
+                                });
+                            }
+                        });
                     });
                 }
                 Err(e) => {
@@ -3191,7 +2169,7 @@ impl CompanionApp {
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                             paint_icon(ui.painter(), ir, Icon::Alert, p.amber);
                             ui.label(RichText::new(e).font(font_semibold(12.2)).color(p.amber));
-                            if secondary_button(ui, p, "Configure Profile ->", None, true, 26.0) {
+                            if secondary_button(ui, p, "Set up build", None, true, 26.0) {
                                 jump_to_profiles = true;
                             }
                         });
@@ -3199,40 +2177,10 @@ impl CompanionApp {
                 }
             }
 
-            ui.add_space(10.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                if primary_button(
-                    ui,
-                    p,
-                    "Start Benchmark Series",
-                    Some(Icon::Play),
-                    !is_running && !queue_busy && plan_ready,
-                    false,
-                    38.0,
-                ) {
-                    self.start_single_benchmark_series(host_is_busy, idle_waiting);
-                }
-
-                if secondary_button(ui, p, "Add to Queue", Some(Icon::Plus), plan_ready, 38.0) {
-                    self.enqueue_current();
-                }
-
-                if danger_button(
-                    ui,
-                    p,
-                    "Cancel",
-                    Some(Icon::Stop),
-                    is_running || queue_busy,
-                    true,
-                    38.0,
-                ) {
-                    self.cancel_active_run_or_queue(is_running);
-                }
-            });
+            if self.config.settings.proof_screenshots {
+                screenshot_notice(ui, p, SCREENSHOT_REMINDER);
+            }
         });
-
         ui.add_space(12.0);
 
         // RIGHT CARD 3: Unattended Benchmark Queue (compact & uncluttered)
@@ -3246,7 +2194,7 @@ impl CompanionApp {
                     section_header(
                         ui,
                         p,
-                        "Benchmark Queue",
+                        "Test queue",
                         Some("Stack routes, presets, or ports for unattended runs"),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -3254,7 +2202,7 @@ impl CompanionApp {
                                 ui,
                                 p,
                                 "Unattended Batch Queue",
-                                "Configure a profile, route, and run count on the left, then click 'Add to Queue'. Repeat for other routes or ports and hit 'Run Queue' to run them all sequentially while you step away.",
+                                "Choose builds and settings in Test, then select Add to queue. Run queue starts them in order.",
                             );
                             if !self.queue.is_empty()
                                 && secondary_button(
@@ -3296,6 +2244,11 @@ impl CompanionApp {
                         },
                     );
 
+                    if self.queue.iter().any(|job| {
+                        job.status == QueueStatus::Pending && job.settings.proof_screenshots
+                    }) {
+                        screenshot_notice(ui, p, SCREENSHOT_REMINDER);
+                    }
                     if self.queue_waiting_idle {
                         callout_frame(p, Tone::Accent).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -3332,9 +2285,7 @@ impl CompanionApp {
                         let mut remove_idx: Option<usize> = None;
                         let q_len = self.queue.len();
 
-                        egui::ScrollArea::vertical()
-                            .id_salt("bench_queue_scroll")
-                            .max_height(190.0)
+                        list_scroll("bench_queue_scroll", 190.0)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 6.0;
                                 for (idx, job) in self.queue.iter().enumerate() {
@@ -3411,7 +2362,11 @@ impl CompanionApp {
                                                             )
                                                             .truncate(),
                                                         )
-                                                        .on_hover_text(&full_tip);
+                                                        .on_hover_text(if job.note.is_empty() {
+                                                            full_tip.clone()
+                                                        } else {
+                                                            format!("{full_tip}\n{}", job.note)
+                                                        });
                                                     },
                                                 );
 
@@ -3512,12 +2467,13 @@ impl CompanionApp {
                     0.0
                 };
                 progress_bar(ui, p, frac, bar_col);
+                if let Some(message) = &snap.screenshot_warning {
+                    screenshot_notice(ui, p, message);
+                }
                 ui.add_space(8.0);
 
                 console_frame(p).show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("run_exec_log")
-                        .max_height(170.0)
+                    list_scroll("run_exec_log", 170.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -3541,355 +2497,10 @@ impl CompanionApp {
         }
     }
 
-    fn ui_results_tab(&mut self, ui: &mut Ui, p: &Palette) {
-        let avail_w = ui.available_width();
-        let viewport_h = (ui.ctx().content_rect().height() - 120.0).max(320.0);
-
-        // Card 1: Folder & Scan Bar
-        card_frame(p).show(ui, |ui| {
-            let input_w = (avail_w * 0.42).clamp(200.0, 480.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                field_label(ui, p, "Results Root");
-                let hint = self
-                    .config
-                    .effective_results_root()
-                    .to_string_lossy()
-                    .into_owned();
-                if ui
-                    .add_sized(
-                        [input_w, 28.0],
-                        egui::TextEdit::singleline(&mut self.config.results_root)
-                            .vertical_align(egui::Align::Center)
-                            .hint_text(hint)
-                            .font(font_mono(12.0)),
-                    )
-                    .changed()
-                {
-                    self.dirty = true;
-                }
-                let scan_busy = self.pending_scan.is_some();
-                if secondary_button(
-                    ui,
-                    p,
-                    if scan_busy {
-                        "Scanning..."
-                    } else {
-                        "Scan Results"
-                    },
-                    Some(Icon::Refresh),
-                    !scan_busy,
-                    30.0,
-                ) {
-                    self.set_ok("Scanning results folder in background...");
-                    self.start_results_scan();
-                }
-                if secondary_button(ui, p, "Open Folder", Some(Icon::Folder), true, 30.0) {
-                    let root = self.config.effective_results_root();
-                    if let Err(e) = open_in_explorer(&root) {
-                        self.set_err(e);
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                field_label(ui, p, "External Series");
-                ui.add_sized(
-                    [input_w, 28.0],
-                    egui::TextEdit::singleline(&mut self.external_folder_input)
-                        .vertical_align(egui::Align::Center)
-                        .hint_text(r"Paste any series folder path to compare A/B")
-                        .font(font_mono(12.0)),
-                );
-                let add_busy = self.pending_add.is_some();
-                if secondary_button(
-                    ui,
-                    p,
-                    if add_busy {
-                        "Inspecting..."
-                    } else {
-                        "Add to Table"
-                    },
-                    Some(Icon::Plus),
-                    !add_busy && !self.external_folder_input.trim().is_empty(),
-                    30.0,
-                ) {
-                    let path = PathBuf::from(self.external_folder_input.trim());
-                    let slot: PendingResult<AddFolderOutcome> = Arc::new(Mutex::new(None));
-                    let slot_bg = Arc::clone(&slot);
-                    let path_bg = path.clone();
-                    thread::spawn(move || {
-                        let row = inspect_series_folder(&path_bg);
-                        if let Ok(mut guard) = slot_bg.lock() {
-                            *guard = Some((path_bg, row));
-                        }
-                    });
-                    self.pending_add = Some(slot);
-                    self.set_ok(format!("Inspecting {} in background...", path.display()));
-                }
-            });
-        });
-
-        // Live KPI Highlight Strip for 1 or 2 selected series
-        let selected_rows: Vec<&SeriesRow> = self.results.iter().filter(|r| r.selected).collect();
-        if !selected_rows.is_empty() {
-            ui.add_space(12.0);
-            self.ui_results_kpi_strip(ui, p, &selected_rows);
-        }
-
-        ui.add_space(12.0);
-
-        // Card 2: Action Toolbar + Results Table
-        let selected_dirs: Vec<PathBuf> = self
-            .results
-            .iter()
-            .filter(|r| r.selected)
-            .map(|r| r.dir.clone())
-            .collect();
-        let report_busy = self.pending_report.is_some();
-        let verify_busy = self.pending_verify.is_some();
-
-        card_frame(p).show(ui, |ui| {
-            section_header(
-                ui,
-                p,
-                "Benchmark Series",
-                Some("Select 1 series to inspect or 2+ series to build a verified A/B report.html"),
-                |ui| {
-                    help_tip(
-                        ui,
-                        p,
-                        "Understanding Benchmark Metrics",
-                        "Avg FPS = overall throughput. 1% Low = average of the slowest 1% of frames (stutter indicator). P99 ms = 99th-percentile frame time (lower is smoother). Verify PASS confirms raw CSV & JSON match SHA-256 hashes.",
-                    );
-                    pill_badge(
-                        ui,
-                        p,
-                        &format!("{} selected", selected_dirs.len()),
-                        if selected_dirs.is_empty() {
-                            Tone::Neutral
-                        } else {
-                            Tone::Accent
-                        },
-                        false,
-                    );
-                },
-            );
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                let report_label = if report_busy {
-                    "Building report.html...".to_owned()
-                } else {
-                    format!("Build & Open report.html ({})", selected_dirs.len())
-                };
-                if primary_button(
-                    ui,
-                    p,
-                    &report_label,
-                    Some(Icon::Report),
-                    !selected_dirs.is_empty() && !report_busy,
-                    false,
-                    34.0,
-                ) {
-                    self.start_report_for_dirs(selected_dirs.clone());
-                }
-
-                if secondary_button(
-                    ui,
-                    p,
-                    if verify_busy {
-                        "Verifying..."
-                    } else {
-                        "Verify First Selected"
-                    },
-                    Some(Icon::ShieldCheck),
-                    !selected_dirs.is_empty() && !verify_busy,
-                    34.0,
-                ) {
-                    let dir = selected_dirs[0].clone();
-                    let title = dir.display().to_string();
-                    let slot: PendingResult<VerifyOutcome> = Arc::new(Mutex::new(None));
-                    let slot_bg = Arc::clone(&slot);
-                    thread::spawn(move || {
-                        let res = verify_folder_detail(&dir);
-                        if let Ok(mut guard) = slot_bg.lock() {
-                            *guard = Some((title, res));
-                        }
-                    });
-                    self.pending_verify = Some(slot);
-                    self.set_ok("Verifying selected series in background...");
-                }
-
-                if let Some(last) = self.last_report_path.clone()
-                    && secondary_button(ui, p, "Open Last Report", Some(Icon::ExternalLink), true, 34.0)
-                    && let Err(e) = open_file_default(&last)
-                {
-                    self.set_err(e);
-                }
-
-                if !selected_dirs.is_empty()
-                    && secondary_button(ui, p, "Clear Selection", None, true, 34.0)
-                {
-                    for r in &mut self.results {
-                        r.selected = false;
-                    }
-                    self.comparison_dirty = true;
-                }
-
-                let matrix_label = if self.show_csv_matrix {
-                    "Hide CSV Matrix"
-                } else {
-                    "Show CSV Matrix"
-                };
-                if secondary_button(ui, p, matrix_label, Some(Icon::Chart), !self.results.is_empty(), 34.0) {
-                    self.show_csv_matrix = !self.show_csv_matrix;
-                }
-            });
-
-            ui.add_space(10.0);
-
-            if self.results.is_empty() {
-                empty_state(
-                    ui,
-                    p,
-                    Icon::Chart,
-                    "No benchmark series discovered yet",
-                    "Run a series in Benchmark & Run, change Results Root, or add any existing folder above.",
-                );
-            } else {
-                let table_h = (viewport_h * 0.44).clamp(220.0, 500.0);
-                well_frame(p).show(ui, |ui| {
-                    egui::ScrollArea::both()
-                        .id_salt("results_table_scroll")
-                        .max_height(table_h)
-                        .show(ui, |ui| {
-                            egui::Grid::new("results_table_grid")
-                                .striped(true)
-                                .spacing([14.0, 8.0])
-                                .show(ui, |ui| {
-                                    for h in [
-                                        "Sel",
-                                        "Series Folder",
-                                        "Route",
-                                        "Valid",
-                                        "Avg FPS",
-                                        "1% Low",
-                                        "P99 ms",
-                                        "Settings Seal",
-                                        "Upscaler DLLs",
-                                        "Story Intro",
-                                        "Verify",
-                                    ] {
-                                        eyebrow_label(ui, p, h);
-                                    }
-                                    ui.end_row();
-
-                                    for row in &mut self.results {
-                                        if ui.checkbox(&mut row.selected, "").changed() {
-                                            self.comparison_dirty = true;
-                                        }
-                                        ui.label(
-                                            RichText::new(&row.name)
-                                                .font(font_semibold(12.5))
-                                                .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(&row.route)
-                                                .font(font_regular(12.5))
-                                                .color(p.text_secondary),
-                                        );
-                                        let pre = if row.has_prewarm { "+P" } else { "" };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}/{}{pre}",
-                                                row.valid_runs, row.measured_runs
-                                            ))
-                                            .font(font_mono(12.0)),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                row.avg_fps.map_or_else(
-                                                    || "—".to_owned(),
-                                                    |v| format!("{v:.1}"),
-                                                ),
-                                            )
-                                            .font(font_mono(12.5))
-                                            .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                row.low_1pct_fps.map_or_else(
-                                                    || "—".to_owned(),
-                                                    |v| format!("{v:.1}"),
-                                                ),
-                                            )
-                                            .font(font_mono(12.5)),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                row.p99_ms.map_or_else(
-                                                    || "—".to_owned(),
-                                                    |v| format!("{v:.2}"),
-                                                ),
-                                            )
-                                            .font(font_mono(12.5)),
-                                        );
-                                        pill_badge(ui, p, &row.seal, Tone::Neutral, false);
-                                        ui.label(
-                                            RichText::new(&row.upscalers)
-                                                .font(font_mono(11.8))
-                                                .color(p.text_secondary),
-                                        );
-                                        if row.story_intro_running {
-                                            pill_badge(ui, p, &row.story_intro, Tone::Danger, false);
-                                        } else {
-                                            ui.label(
-                                                RichText::new(&row.story_intro)
-                                                    .font(font_regular(12.0))
-                                                    .color(p.text_secondary),
-                                            );
-                                        }
-                                        if row.all_passed {
-                                            pill_badge(
-                                                ui,
-                                                p,
-                                                &format!(
-                                                    "PASS {}/{}",
-                                                    row.verified_runs, row.total_runs
-                                                ),
-                                                Tone::Success,
-                                                false,
-                                            );
-                                        } else {
-                                            pill_badge(
-                                                ui,
-                                                p,
-                                                &format!(
-                                                    "FAIL {}/{} ({})",
-                                                    row.verified_runs,
-                                                    row.total_runs,
-                                                    row.series_problems.len()
-                                                ),
-                                                Tone::Danger,
-                                                false,
-                                            );
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                });
-            }
-        });
-
-        // Refresh cached A/B settings diff & Excel/CSV comparison matrix only on change.
+    fn ui_matrix_details(&mut self, ui: &mut Ui, p: &Palette) {
         if self.comparison_dirty {
             self.cached_comparison = compare_selected_settings(&self.results);
-            self.cached_csv_matrix = build_csv_matrix(&self.results);
+            self.cached_csv_matrix = build_csv_matrix(&self.results, &self.workspace.lib);
             self.comparison_dirty = false;
         }
 
@@ -3921,7 +2532,7 @@ impl CompanionApp {
                             ui,
                             p,
                             "Fair A/B Comparison Verdict",
-                            "Compares every detected in-game graphics setting and upscaler across your selected series. FAIR MATCH means both sides used identical graphics settings; MISMATCH lists every differing option below.",
+                            "Compares game settings at the start and end. Port settings and loaded upscaler files are checked separately. A loaded file does not identify the active upscaler.",
                         );
                         pill_badge(ui, p, &cmp.verdict, verdict_tone, true);
                     },
@@ -4146,190 +2757,7 @@ impl CompanionApp {
         }
     }
 
-    fn ui_results_kpi_strip(&self, ui: &mut Ui, p: &Palette, selected: &[&SeriesRow]) {
-        let avail_w = ui.available_width();
-        let cols = if avail_w >= 920.0 { 4 } else { 2 };
-        let gap = 12.0;
-        let tile_w = ((avail_w - gap * ((cols - 1) as f32)) / (cols as f32)).max(150.0);
-
-        let a = selected[0];
-        let b_opt = selected.get(1).copied();
-
-        let delta_fmt = |base: Option<f64>,
-                         cmp: Option<f64>,
-                         higher_is_better: bool|
-         -> Option<(String, Tone)> {
-            let (bv, cv) = (base?, cmp?);
-            if bv.abs() <= f64::EPSILON {
-                return None;
-            }
-            let pct = ((cv - bv) / bv) * 100.0;
-            let tone = if pct.abs() < 0.25 {
-                Tone::Neutral
-            } else if (pct > 0.0) == higher_is_better {
-                Tone::Success
-            } else {
-                Tone::Danger
-            };
-            Some((format!("{pct:+.1}%"), tone))
-        };
-
-        let (fps_val, fps_sub, fps_delta) = if let Some(b) = b_opt {
-            (
-                b.avg_fps
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} FPS")),
-                format!(
-                    "vs {} ({})",
-                    a.name,
-                    a.avg_fps
-                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
-                ),
-                delta_fmt(a.avg_fps, b.avg_fps, true),
-            )
-        } else {
-            (
-                a.avg_fps
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} FPS")),
-                format!("{} · {}/{} valid", a.name, a.valid_runs, a.measured_runs),
-                None,
-            )
-        };
-
-        let (low_val, low_sub, low_delta) = if let Some(b) = b_opt {
-            (
-                b.low_1pct_fps
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} FPS")),
-                format!(
-                    "Baseline: {}",
-                    a.low_1pct_fps
-                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
-                ),
-                delta_fmt(a.low_1pct_fps, b.low_1pct_fps, true),
-            )
-        } else {
-            (
-                a.low_1pct_fps
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} FPS")),
-                "1% low average".to_owned(),
-                None,
-            )
-        };
-
-        let (p99_val, p99_sub, p99_delta) = if let Some(b) = b_opt {
-            (
-                b.p99_ms
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} ms")),
-                format!(
-                    "Baseline: {}",
-                    a.p99_ms
-                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} ms"))
-                ),
-                delta_fmt(a.p99_ms, b.p99_ms, false),
-            )
-        } else {
-            (
-                a.p99_ms
-                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.2} ms")),
-                "99th percentile frame time".to_owned(),
-                None,
-            )
-        };
-
-        let (ver_val, ver_sub, ver_accent, ver_badge) = if let Some(b) = b_opt {
-            let both_ok = a.all_passed && b.all_passed;
-            (
-                if both_ok { "VERIFIED" } else { "CHECK FAIL" }.to_owned(),
-                format!(
-                    "A: {}/{} · B: {}/{}",
-                    a.verified_runs, a.total_runs, b.verified_runs, b.total_runs
-                ),
-                if both_ok { p.emerald } else { p.rose },
-                Some((
-                    if both_ok { "A/B OK" } else { "ISSUES" }.to_owned(),
-                    if both_ok { Tone::Success } else { Tone::Danger },
-                )),
-            )
-        } else {
-            (
-                if a.all_passed { "VERIFIED" } else { "FAILED" }.to_owned(),
-                format!("{}/{} runs passed SHA-256", a.verified_runs, a.total_runs),
-                if a.all_passed { p.emerald } else { p.rose },
-                None,
-            )
-        };
-
-        let render_tile = |ui: &mut Ui, idx: usize| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(tile_w, 0.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| match idx {
-                    0 => kpi_tile(
-                        ui,
-                        p,
-                        if b_opt.is_some() {
-                            "Avg FPS (B vs A)"
-                        } else {
-                            "Average FPS"
-                        },
-                        &fps_val,
-                        &fps_sub,
-                        p.accent,
-                        fps_delta.as_ref().map(|(s, t)| (s.as_str(), *t)),
-                    ),
-                    1 => kpi_tile(
-                        ui,
-                        p,
-                        "1% Low FPS",
-                        &low_val,
-                        &low_sub,
-                        p.purple,
-                        low_delta.as_ref().map(|(s, t)| (s.as_str(), *t)),
-                    ),
-                    2 => kpi_tile(
-                        ui,
-                        p,
-                        "P99 Frame Time",
-                        &p99_val,
-                        &p99_sub,
-                        p.amber,
-                        p99_delta.as_ref().map(|(s, t)| (s.as_str(), *t)),
-                    ),
-                    _ => kpi_tile(
-                        ui,
-                        p,
-                        "Integrity Seal",
-                        &ver_val,
-                        &ver_sub,
-                        ver_accent,
-                        ver_badge.as_ref().map(|(s, t)| (s.as_str(), *t)),
-                    ),
-                },
-            );
-        };
-
-        if cols == 4 {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for i in 0..4 {
-                    render_tile(ui, i);
-                }
-            });
-        } else {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                render_tile(ui, 0);
-                render_tile(ui, 1);
-            });
-            ui.add_space(10.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                render_tile(ui, 2);
-                render_tile(ui, 3);
-            });
-        }
-    }
-
-    fn ui_about_tab(&mut self, ui: &mut Ui, p: &Palette) {
+    fn ui_full_credits(&mut self, ui: &mut Ui, p: &Palette) {
         let mut clicked_url: Option<&'static str> = None;
 
         // Card 1: Project Hero & Quick Support/Repo Links
@@ -4701,7 +3129,7 @@ impl CompanionApp {
 }
 
 impl eframe::App for CompanionApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Ensure chosen Dark/Light palette stays locked even if OS theme changes.
         if self.applied_dark_mode != Some(self.config.dark_mode) {
             apply_theme(ctx, self.config.dark_mode);
@@ -4723,6 +3151,7 @@ impl eframe::App for CompanionApp {
         }
 
         self.poll_background_tasks();
+        self.picker.poll(&self.config);
 
         let mut is_running = self.runner.as_ref().is_some_and(SeriesRunner::is_running);
 
@@ -4766,7 +3195,6 @@ impl eframe::App for CompanionApp {
         // Fast poll while background UI tasks finish; slow 0.5 Hz cadence while
         // the game is actively benchmarking to keep OpenGL submissions minimal.
         let bg_task_active = self.pending_scan.is_some()
-            || self.pending_add.is_some()
             || self.pending_report.is_some()
             || self.pending_verify.is_some();
         let repaint_interval = if bg_task_active {
@@ -4779,129 +3207,9 @@ impl eframe::App for CompanionApp {
         ctx.request_repaint_after(repaint_interval);
 
         let p = Palette::for_mode(self.config.dark_mode);
+        self.draw_workspace(ctx, &p);
 
-        // Top App Bar
-        egui::TopBottomPanel::top("bf_header")
-            .frame(
-                Frame::new()
-                    .fill(p.bg_header)
-                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(Margin::symmetric(16, 10)),
-            )
-            .show(ctx, |ui| {
-                self.ui_header(ctx, ui, &p);
-            });
-
-        // Bottom Status Bar (truncates long paths cleanly so right telemetry never overlaps)
-        egui::TopBottomPanel::bottom("bf_status")
-            .frame(
-                Frame::new()
-                    .fill(p.bg_header)
-                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(Margin::symmetric(16, 7)),
-            )
-            .show(ctx, |ui| {
-                let pending_q = self
-                    .queue
-                    .iter()
-                    .filter(|j| j.status == QueueStatus::Pending)
-                    .count();
-                let show_q_pill = pending_q > 0 || self.queue_running || self.queue_waiting_idle;
-                let right_reserve = if is_running {
-                    if show_q_pill { 300.0 } else { 170.0 }
-                } else if show_q_pill {
-                    355.0
-                } else {
-                    230.0
-                };
-                let left_max = (ui.available_width() - right_reserve - 26.0).max(120.0);
-
-                ui.horizontal(|ui| {
-                    let dot_color = if self.status_is_error {
-                        p.rose
-                    } else {
-                        p.emerald
-                    };
-                    status_dot(ui, dot_color, true);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_max, 0.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.status_line)
-                                        .font(font_regular(12.0))
-                                        .color(if self.status_is_error {
-                                            p.rose
-                                        } else {
-                                            p.text_secondary
-                                        }),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&self.status_line);
-                        },
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        if show_q_pill {
-                            let q_txt = if self.queue_waiting_idle {
-                                format!("Queue: waiting idle ({pending_q})")
-                            } else {
-                                format!("Queue: {pending_q} pending")
-                            };
-                            pill_badge(
-                                ui,
-                                &p,
-                                &q_txt,
-                                if self.queue_running || self.queue_waiting_idle {
-                                    Tone::Accent
-                                } else {
-                                    Tone::Neutral
-                                },
-                                self.queue_running || self.queue_waiting_idle,
-                            );
-                        }
-                        if is_running {
-                            pill_badge(ui, &p, "BENCHMARK ACTIVE", Tone::Accent, true);
-                        } else if let Some(Ok(sample)) = self.idle_monitor.latest() {
-                            let gpu = sample
-                                .background_gpu_pct
-                                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.0}%"));
-                            ui.label(
-                                RichText::new(format!(
-                                    "Host BG · CPU {:.1}% · GPU {gpu}",
-                                    sample.background_cpu_pct
-                                ))
-                                .font(font_mono(11.5))
-                                .color(p.text_dim),
-                            );
-                        }
-                    });
-                });
-            });
-
-        // Main Responsive Scrollable Workspace
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.bg_canvas).inner_margin(Margin::same(0)))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(("main_scroll", self.config.advanced_mode, self.tab as u8))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if !self.config.advanced_mode {
-                            centered_workspace(ui, 880.0, |ui| self.ui_simple_view(ui, &p));
-                        } else {
-                            centered_workspace(ui, 1620.0, |ui| match self.tab {
-                                Tab::Profiles => self.ui_profiles_tab(ui, &p),
-                                Tab::Benchmark => self.ui_benchmark_tab(ui, &p),
-                                Tab::Results => self.ui_results_tab(ui, &p),
-                                Tab::About => self.ui_about_tab(ui, &p),
-                            });
-                        }
-                    });
-            });
+        self.picker.finish_frame(ctx, frame, &self.config);
 
         // Re-sync PDH pause immediately if a UI click launched a benchmark on this frame.
         let running_after_ui = self.runner.as_ref().is_some_and(SeriesRunner::is_running);
@@ -5009,13 +3317,12 @@ fn centered_workspace(ui: &mut Ui, max_w: f32, body: impl FnOnce(&mut Ui)) {
             // For ultrawide viewports where `side_margin` exceeded i8::MAX, center precisely.
             if side_margin > 127.0 {
                 let extra = ((total_w - content_w) * 0.5 - 127.0).max(0.0);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(extra);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, 0.0),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        body,
-                    );
+                // Only inset horizontally. A horizontal row with a zero-height
+                // child leaves nested scroll areas at their minimum height.
+                let rect = ui.available_rect_before_wrap().shrink2(Vec2::new(extra, 0.));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    body(ui);
                 });
             } else {
                 ui.set_min_width(ui.available_width());
@@ -5066,30 +3373,42 @@ fn two_col_responsive<S>(
     }
 }
 
+/// A vertical list that shows up to `height` points before it scrolls.
+///
+/// `two_col_responsive` starts its columns with a height of 0. A `ScrollArea`
+/// with no height left falls back to egui's minimum of 64 points, however tall
+/// the window is, so the minimum is set to `height` too. A shorter list still
+/// shrinks to its content.
+fn list_scroll(salt: &str, height: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(height)
+        .min_scrolled_height(height)
+}
+
 /// Computes the Excel/CSV comparison matrix from discovered series rows (cached
 /// in `CompanionApp` and recomputed only when results or selection change).
-fn build_csv_matrix(results: &[SeriesRow]) -> Option<CachedCsvMatrix> {
+fn build_csv_matrix(results: &[SeriesRow], lib: &library::Library) -> Option<CachedCsvMatrix> {
     let picked_indices: Vec<usize> = {
         let sel: Vec<usize> = results
             .iter()
             .enumerate()
             .filter(|(_, r)| r.selected)
             .map(|(i, _)| i)
-            .take(8)
             .collect();
         if sel.is_empty() {
-            (0..results.len().min(8)).collect()
+            (0..results.len().min(virage_model::html::MAX_GROUPS)).collect()
         } else {
             sel
         }
     };
-    if picked_indices.is_empty() {
+    if picked_indices.is_empty() || picked_indices.len() > virage_model::html::MAX_GROUPS {
         return None;
     }
 
     let rows: Vec<&SeriesRow> = picked_indices.iter().map(|&i| &results[i]).collect();
     let has_ab = rows.len() >= 2;
-    let letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    let letters = virage_model::html::LETTERS;
 
     let mean_doc_metric = |row: &SeriesRow, key: &str| -> Option<f64> {
         let mut sum = 0.0;
@@ -5285,7 +3604,13 @@ fn build_csv_matrix(results: &[SeriesRow]) -> Option<CachedCsvMatrix> {
     let headers: Vec<String> = rows
         .iter()
         .enumerate()
-        .map(|(i, r)| format!("{}: {}", letters.get(i).copied().unwrap_or('?'), r.name))
+        .map(|(i, r)| {
+            let id = char::from(letters[i]);
+            match lib.info.get(&r.dir) {
+                Some(e) if e.build != r.name => format!("{id}: {} · {}", e.build, r.name),
+                _ => format!("{id}: {}", r.name),
+            }
+        })
         .collect();
 
     Some(CachedCsvMatrix {
@@ -5474,26 +3799,69 @@ pub fn run_gui() -> Result<(), String> {
     .map_err(|e| format!("GUI error: {e}"))
 }
 
-/// Height of the Run Benchmark row's controls (dropdowns, number box), so
-/// they line up (#165).
-const RUN_ROW_CONTROL_H: f32 = 30.0;
+const SCREENSHOT_REMINDER: &str = "Keep the game in front until the series ends. Switching windows during capture can skip screenshots.";
 
-/// A label line of fixed height, content centred vertically, so a "?" badge
-/// next to a label doesn't push it below the labels beside it (#165).
-fn label_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(0.0, 20.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_height(20.0);
-            add(ui);
-        },
-    );
+fn screenshot_notice(ui: &mut Ui, p: &Palette, message: &str) {
+    ui.add_space(6.0);
+    callout_frame(p, Tone::Warning).show(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(message).color(p.amber)).wrap());
+    });
+}
+
+fn portwatch_checklist(ui: &mut Ui, preset: Preset, p: &Palette) {
+    let setup = match preset {
+        Preset::PortWatchSeriesX => "Series X · 2560×1440 render → 3840×2160 output",
+        Preset::PortWatchSeriesS => "Series S · 1280×720 render → 1920×1080 output",
+        _ => return,
+    };
+    ui.add_space(6.0);
+    callout_frame(p, Tone::Accent).show(ui, |ui| {
+        ui.label(RichText::new(format!("Set in your port before starting: {setup}")).strong());
+        if let Some(level) = preset.rt_shadow_quality() {
+            ui.label(format!("Set both directional and local RT shadows to {level}."));
+        }
+        ui.label("Any upscaler · motion blur off · frame generation off. VIrage checks the actual resolutions.");
+        ui.label("Turn on the port's FPS overlay. PNGs use the actual game window size.");
+        ui.label("Reference track · 7 passes · 1 prewarm + 1 measured run each. About 25 min, depending on the system. Update the mod and tracks first.");
+    });
+}
+
+fn check_port_file(port: &str) -> Result<(), String> {
+    let path = Path::new(port.trim());
+    if path.is_file() {
+        return Ok(());
+    }
+    let file = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("Port executable");
+    Err(format!(
+        "{file} was not found. Use Browse to choose the port executable."
+    ))
+}
+
+/// The game folder field's hint: required when the port starts the game itself.
+fn game_folder_hint(port_exe: &str) -> &'static str {
+    if crate::orchestrator::is_title_runner(Path::new(port_exe.trim())) {
+        r"Required: the game folder this port starts (never written to)"
+    } else {
+        r"Optional: protected game install directory (never written to)"
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_rejects_a_missing_port_before_launch() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        assert!(check_port_file(exe.to_str().unwrap()).is_ok());
+        assert!(check_port_file(dir.to_str().unwrap()).is_err());
+        let err = check_port_file(dir.join("missing-port/larp.exe").to_str().unwrap()).unwrap_err();
+        assert!(err.contains("larp.exe") && err.contains("Browse"));
+    }
 
     #[test]
     fn windows_system_fonts_load_into_egui_context() {
@@ -5502,6 +3870,27 @@ mod tests {
             .expect("Windows system fonts must load cleanly");
         apply_theme(&ctx, true);
         apply_theme(&ctx, false);
+    }
+
+    #[test]
+    fn screenshot_notice_wraps_in_a_narrow_run_panel() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, &system_root_dir()).unwrap();
+        for dark in [true, false] {
+            apply_theme(&ctx, dark);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 400.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let width = ui.available_width();
+                    screenshot_notice(ui, &Palette::for_mode(dark), SCREENSHOT_REMINDER);
+                    assert!(ui.min_rect().width() <= width + 1.0);
+                    assert!(ui.min_rect().height() > 40.0);
+                });
+            });
+        }
     }
 
     #[test]
@@ -5527,6 +3916,67 @@ mod tests {
             assert!(size.x >= 720.0 && size.y >= 520.0, "{w}x{h} -> {size:?}");
             assert!(size.x <= (w - 48.0).max(720.0), "{w}x{h} -> {size:?}");
             assert!(size.y <= (h - 84.0).max(520.0), "{w}x{h} -> {size:?}");
+        }
+    }
+
+    /// Height of a `list_scroll` with `rows` rows of 60 points in the left
+    /// column of a page laid out like the App's (main scroll area, two columns
+    /// from 880 points on).
+    fn list_height_in_left_column(window_w: f32, rows: usize) -> f32 {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        // The scroll area settles on its size after the first frames.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(window_w, 900.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            two_col_responsive(
+                                ui,
+                                &mut height,
+                                0.36,
+                                880.0,
+                                |height, ui| {
+                                    // The space the list takes in the page: the
+                                    // `inner_rect` it returns is not shrunk yet.
+                                    let taken = ui.scope(|ui| {
+                                        list_scroll("test_list", 300.0).show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            for _ in 0..rows {
+                                                ui.allocate_space(Vec2::new(100.0, 60.0));
+                                            }
+                                        });
+                                    });
+                                    *height = taken.response.rect.height();
+                                },
+                                |_, _| {},
+                            );
+                        });
+                });
+            });
+        }
+        height
+    }
+
+    #[test]
+    fn lists_use_their_full_height_in_two_columns() {
+        for window_w in [1600.0, 800.0] {
+            // More rows than fit: the full height, not egui's minimum of 64.
+            assert_eq!(
+                list_height_in_left_column(window_w, 10),
+                300.0,
+                "{window_w}"
+            );
+            // Fewer rows: no empty space below them.
+            assert_eq!(list_height_in_left_column(window_w, 2), 120.0, "{window_w}");
         }
     }
 
@@ -5594,9 +4044,6 @@ mod tests {
             ..GuiConfig::default()
         };
         let root_a = cfg.effective_results_root_for(Some(&cfg.profiles[0]));
-        assert_eq!(
-            root_a,
-            PathBuf::from(r"D:\Ports\A\mods\VIrage\results")
-        );
+        assert_eq!(root_a, PathBuf::from(r"D:\Ports\A\mods\VIrage\results"));
     }
 }

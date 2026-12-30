@@ -65,6 +65,8 @@ pub struct ScriptSide {
     intro_checked: bool,
     /// What it found (the run document's `story_intro`).
     story_intro: Option<StoryIntro>,
+    /// The title's idle camera showed on the last tick.
+    idle_camera: bool,
     /// Harness start-up skip; survives the per-run reset.
     startup: StartupSkip,
 }
@@ -129,6 +131,13 @@ impl ScriptSide {
                     );
                     lock.set_target(target.clone());
                 }
+                // Nobody touches the controls during a run, so the title would
+                // show its idle camera (#178).
+                let idle = env.reset_idle_timer();
+                if idle != self.idle_camera {
+                    crate::info!("the title's idle camera {} ({})", if idle { "shows" } else { "is gone" }, run_name(self.kind));
+                }
+                self.idle_camera = idle;
                 if self.failure.is_none() && self.restored.is_none() {
                     if !self.intro_checked {
                         // Once per run, before the bind of a player flight.
@@ -337,6 +346,24 @@ mod tests {
         let a = s.tick(&run(2, Some(Vec3::new(5.0, 5.0, 5.0)), "am_clear"), &w, &e, &none()).unwrap();
         assert!(a.player_bound && a.weather_applied && a.restore.is_none());
         assert_eq!(a.player_pos, Some(Vec3::new(5.0, 5.0, 5.0)));
+    }
+
+    #[test]
+    fn the_idle_timer_is_reset_on_every_tick_of_a_run_and_only_there() {
+        let (w, e) = (FakeWorld::new(Vec3::new(0.0, 0.0, 0.0)), FakeEnv::new());
+        let mut s = ScriptSide::default();
+        e.idle_camera.set(3);
+        s.tick(&Order::None, &w, &e, &none());
+        assert_eq!(e.idle_camera.get(), 3, "left alone outside a run");
+        for left in [2, 1, 0] {
+            s.tick(&run(1, None, "am_clear"), &w, &e, &none()).unwrap();
+            assert_eq!((e.idle_camera.get(), s.idle_camera), (left, true));
+        }
+        s.tick(&run(1, None, "am_clear"), &w, &e, &none()).unwrap();
+        assert!(!s.idle_camera);
+        e.idle_camera.set(1);
+        s.tick(&Order::Restore { run_id: 1 }, &w, &e, &none()).unwrap();
+        assert_eq!(e.idle_camera.get(), 1, "the restore hands the camera back");
     }
 
     #[test]

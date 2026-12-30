@@ -4,6 +4,24 @@ Each section starts from what you see: the reason printed by `record.py`
 (also in `run.json` → `reason`) or what the game shows on screen. The exit
 codes and `failure.code` values are listed in [Failure codes](failures.md).
 
+## Logs to send with a bug report
+
+- **VIrage-App**: `VIrage-App.log` next to `VIrage-App.exe`, and a copy in
+  each series folder. When a port exits with an error, the App's log shows the
+  command it ran, the exit code and the port's last error lines (all of them in
+  `port-stderr-<step>.log` in the series folder).
+- **The VIrage DLL**: `mods\VIrage\VIrage.log` in the port's mods folder.
+- **`virage.exe`**: the run folder (`runs\<id>`), with `run.json`.
+
+## "VIrage-App: the port exited with code 2"
+
+The port printed its usage and stopped: it didn't get the command line it
+expects. Ports started directly (`larp.exe`, `vodka.exe`,
+`vodka-continued.exe` and other `vodka-*` builds, `victory.exe`, the
+Coroq and Kelvaroq engines, and `tequila.exe`) need the game: set the game folder in the App, and
+the App starts them as `run <game exe> --execute`. With a port launcher
+(`larp-launcher.exe`, `vodka-launcher.exe`), the App starts it as is.
+
 ## "Victory could not write a game save"
 
 **What you see.** The run stops with
@@ -66,3 +84,22 @@ or `--load-dlls-env`) loads it even earlier. With a very fast port and
 
 See [Diagnose a flyover freeze](development.md#diagnose-a-flyover-freeze).
 
+
+## Native profile fails at launch
+
+Check that the selected .exe is the built program. Remove run, play and --execute from
+the extra arguments. Check the read-only game folder for the selected mode and choose
+a separate mods directory. The profile does not build the executable or change global
+environment variables. A complete flight and clean exit on each port still need validation.
+
+## NVIDIA shader heap (#200)
+
+Use VIrage-App check-heap with the executable path to query its driver profile.
+The Test page reads the selected programs and lets you refresh the values. The DLL
+records the actual host's setting at startup (which may differ for a launcher).
+The optional nvidia_shader_heap_bytes value is in bytes. Null means unavailable,
+including profiles without a reported setting. No profile is created or modified.
+The 2048 MiB warning is advisory for ports that request that much memory.
+The per-program heap is separate from the disk shader cache.
+
+Idea credit to Meridian. The read-only implementation uses NVIDIA NVAPI DRS.

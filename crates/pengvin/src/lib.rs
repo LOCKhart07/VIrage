@@ -61,7 +61,8 @@ impl Access for TitleMemory {
 
     fn write(&self, addr: usize, data: &[u8]) -> bool {
         // SAFETY: the engine writes only values the title itself puts there
-        // (the depth-of-field mode), at an address of its verified build.
+        // (the depth-of-field mode, no time without input), at an address of
+        // its verified build.
         unsafe { self.memory.write(addr, data) }
     }
 

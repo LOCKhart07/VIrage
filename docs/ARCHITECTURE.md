@@ -899,3 +899,23 @@ Four tests check these values:
   runs the whole skip in this process: machine-code stubs for the fade
   check, the camera call and the kill entry, a vtable in a synthetic
   image's `.rdata`, thread objects on the heap.
+
+### Idle camera (`title::idle`)
+
+Without player input the title cuts to its cinematic idle camera, with black
+bars and depth of field. VIrage's camera writes count as no input, so it also
+comes during a run (#178). The gameplay camera director counts the
+milliseconds without input, sets the count to 0 on input and compares it with
+a limit once a frame. On every script tick of a run VIrage sets the count to 0
+too. A mismatch of a site leaves the idle camera alone (with a warning), never
+stops the benchmark. The log says if that camera shows anyway.
+
+| Site | Address | Bytes | What it proves |
+|---|---|---|---|
+| `idle:gameplay camera director getter` | `0x145073C10` | 8 | `mov rax,[rip+0x1499FECE8]; ret` |
+| `idle:FUN_14420DE10+0x5E` | `0x14420DE6E` | 38 | the count is the `u32` at `+0xA7C`: 0 on input, else the frame's milliseconds are added |
+| `idle:FUN_14420DE10+0xE7` | `0x14420DEF7` | 10 | the count above the limit sets the byte at `+0xA90` |
+| `idle:FUN_140C75A10+0x23` | `0x140C75A33` | 21 | the cinematic side reads that byte from the object the getter returns, so both are the same object |
+
+`CAM::_TRIGGER_CINEMATIC_CAM_EXIT` (`0x143CD9730`) does not end this camera: it
+only leaves the cinematic mode the player switched on.

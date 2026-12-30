@@ -835,6 +835,16 @@ fn definitions_match(stored: &Value, want: &Value, doc: &Value) -> bool {
     // `None`: no background load at all, so any version may have written it.
     let columns = doc.pointer("/background/columns").and_then(Value::as_array).map(Vec::len);
     let same = |k: &String, text: &Value| {
+        // Preserve exact earlier PortWatch descriptions. check_settings
+        // still recomputes every seal using both RT shadow requirements.
+        if k == "settings" && w.get(k) != Some(text) {
+            let Some(current) = w.get(k).and_then(Value::as_str) else { return false };
+            let previous = current.replace(report::PORTWATCH_RT_RULE, "");
+            return previous.contains("output and render sizes, base profile")
+                && (*text == previous
+                    || (*text == previous.replace("render sizes, base profile", "render sizes, 2/3 scaling, base profile")
+                        && ["start", "end"].iter().all(|edge| doc["settings"][edge]["applied"]["scaling_mode"] == "Mode2o3")));
+        }
         if k != "background" || Platform::of(doc) != Some(Platform::Windows) {
             return w.get(k) == Some(text);
         }
@@ -864,7 +874,9 @@ fn check_constants(v: &mut Verification, doc: &Value) {
     // An unknown system fails the comparison of `measurement`, which names it.
     let platform = Platform::of(doc).unwrap_or_default();
     let mut bad: Vec<&str> = Vec::new();
-    if !definitions_match(&doc["definitions"], &report::definitions_json(platform), doc) {
+    let portwatch = doc.pointer("/config/preset").and_then(Value::as_str)
+        .and_then(crate::settings::Preset::parse).is_some_and(crate::settings::Preset::is_portwatch);
+    if !definitions_match(&doc["definitions"], &report::definitions_for(platform, portwatch), doc) {
         bad.push("definitions");
     }
     bad.extend([
@@ -1057,6 +1069,42 @@ fn check_upscalers(v: &mut Verification, doc: &Value) {
     }
 }
 
+/// Verify files again at embedding time. Apply the limit to the read itself
+/// as well as the metadata so a growing file cannot exhaust memory.
+pub(crate) fn snapshot_png(dir: &std::path::Path, item: &crate::report::SnapshotEntry) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let name = &item.file;
+    if !crate::report::valid_snapshot_filename(name) {
+        return Err(format!("unsafe snapshot filename '{name}'"));
+    }
+    let path = dir.join(name);
+    let meta = path.symlink_metadata().map_err(|_| format!("{name} missing"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{name} is not a regular file"));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(format!("{name} exceeds 32 MiB snapshot limit"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| format!("{name} unreadable"))?;
+    if bytes.len() as u64 > MAX_BYTES || item.bytes.is_some_and(|n| n != bytes.len() as u64) {
+        return Err(format!("{name} unexpected file size"));
+    }
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(&item.sha256) {
+        return Err(format!("{name} hash mismatch"));
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") || bytes.len() < 33
+        || bytes[16..20] != item.width.to_be_bytes() || bytes[20..24] != item.height.to_be_bytes()
+        || u64::from(item.width) * u64::from(item.height) > 4096 * 2160
+    {
+        return Err(format!("{name} invalid PNG header or dimensions"));
+    }
+    Ok(bytes)
+}
+
 fn check_snapshots(v: &mut Verification, doc: &Value, dir: Option<&std::path::Path>) {
     let Some(sn) = doc.get("snapshots").filter(|x| !x.is_null()) else {
         return;
@@ -1076,37 +1124,15 @@ fn check_snapshots(v: &mut Verification, doc: &Value, dir: Option<&std::path::Pa
         );
         return;
     };
-    // Cap snapshot file reads at 16 MiB and refuse symlinks / non-regular files
-    // (matching `collectors.rs`) so verification cannot be used as a hash oracle
-    // or OOM vector.
-    const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
     let mut bad = Vec::new();
     for item in &rec.items {
-        if !crate::report::valid_snapshot_filename(&item.file) {
-            bad.push(format!("unsafe snapshot filename '{}'", item.file));
-            continue;
+        if let Some(size) = item.render
+            && doc.pointer("/settings/end/applied/render") != Some(&json!(size))
+        {
+            bad.push(format!("{} render size differs from the end of measurement", item.file));
         }
-        let path = dir.join(&item.file);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            bad.push(format!("{} missing", item.file));
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            bad.push(format!("{} is not a regular file", item.file));
-            continue;
-        }
-        if meta.len() > MAX_SNAPSHOT_BYTES {
-            bad.push(format!("{} exceeds 16 MiB snapshot limit", item.file));
-            continue;
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let got = sha256_hex(&bytes);
-                if !got.eq_ignore_ascii_case(&item.sha256) {
-                    bad.push(format!("{} hash mismatch ({got})", item.file));
-                }
-            }
-            Err(_) => bad.push(format!("{} unreadable", item.file)),
+        if let Err(e) = snapshot_png(dir, item) {
+            bad.push(e);
         }
     }
     v.add(
@@ -2271,6 +2297,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn original_portwatch_definition_only_matches_its_original_scale() {
+        let want = report::definitions_for(Platform::Windows, true);
+        let mut old = want.clone();
+        let previous = want["settings"].as_str().unwrap()
+            .replace(report::PORTWATCH_RT_RULE, "");
+        assert_ne!(previous, want["settings"]);
+        old["settings"] = json!(previous.replace("render sizes, base profile", "render sizes, 2/3 scaling, base profile"));
+        let mut doc = json!({"settings": {
+            "start": {"applied": {"scaling_mode": "Mode2o3"}},
+            "end": {"applied": {"scaling_mode": "Mode2o3"}}
+        }});
+        assert!(definitions_match(&old, &want, &doc));
+        doc["settings"]["start"]["applied"]["scaling_mode"] = json!("Mode1o1");
+        assert!(!definitions_match(&old, &want, &doc));
+        old["settings"] = json!(previous);
+        assert!(definitions_match(&old, &want, &doc));
+        assert!(definitions_match(&want, &want, &doc));
+    }
+
+    #[test]
     fn definitions_match_checks_nested_and_grouped_members() {
         let (json_text, _csv, _route) = honest_run(0);
         let doc: Value = serde_json::from_str(&json_text).unwrap();
@@ -2595,12 +2641,12 @@ pub(crate) mod tests {
             );
         }
 
-        // 3. New VIrage 1.0.0 runs compare cleanly against legacy BenchFlight 0.1.0 runs and render report.html.
+        // 3. New VIrage runs compare cleanly against legacy BenchFlight 0.1.0 runs and render report.html.
         let (v1_json, v1_csv, _) = honest_run(0);
         let v1_doc: Value = serde_json::from_str(&v1_json).unwrap();
         assert_eq!(v1_doc["schema"], json!("virage.run"));
         assert_eq!(v1_doc["mod"]["name"], json!("VIrage"));
-        assert_eq!(v1_doc["mod"]["version"], json!("1.0.0"));
+        assert_eq!(v1_doc["mod"]["version"], json!(env!("CARGO_PKG_VERSION")));
         assert!(report::canonical_report(&v1_doc).starts_with("virage.run.v1\n"));
 
         let new_runs = vec![
@@ -2610,7 +2656,7 @@ pub(crate) mod tests {
         let new_sum = series::series_summary(&new_runs, 2, Vec::new());
         assert_eq!(new_sum["schema"], json!("virage.series"));
         assert_eq!(new_sum["mod"]["name"], json!("VIrage"));
-        assert_eq!(new_sum["mod"]["version"], json!("1.0.0"));
+        assert_eq!(new_sum["mod"]["version"], json!(env!("CARGO_PKG_VERSION")));
         assert!(series::is_series_schema(series::SERIES_SCHEMA) && series::is_series_schema(series::LEGACY_SERIES_SCHEMA));
         assert!(series::is_compare_schema(series::COMPARE_SCHEMA) && series::is_compare_schema(series::LEGACY_COMPARE_SCHEMA));
         let cmp = series::compare(&legacy_sum, &new_sum);
@@ -2624,6 +2670,7 @@ pub(crate) mod tests {
                 doc: doc1,
                 frames: parse_csv(std::str::from_utf8(&csv1).unwrap()).unwrap(),
                 verified: Some(true),
+                snapshot_dir: None,
                 collectors: Vec::new(),
             },
             crate::html::ReportRun {
@@ -2632,6 +2679,7 @@ pub(crate) mod tests {
                 doc: v1_doc,
                 frames: parse_csv(std::str::from_utf8(&v1_csv).unwrap()).unwrap(),
                 verified: Some(true),
+                snapshot_dir: None,
                 collectors: Vec::new(),
             },
         ];

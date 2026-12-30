@@ -454,9 +454,25 @@ impl Config {
                 legacy_used.join(", ")
             ));
         }
+        self.apply_portwatch();
         if self.measured_runs == 0 && self.warmup_runs_effective() == 0 {
             warnings.push("VIRAGE_RUNS=0 needs VIRAGE_WARMUP_RUNS=1; flying one measured run".into());
             self.measured_runs = 1;
+        }
+    }
+
+    /// Apply after INI and environment parsing so option order cannot change the run.
+    pub fn apply_portwatch(&mut self) {
+        if self.preset.is_portwatch() {
+            self.route = crate::track::REFERENCE_PATH.into();
+            self.proof_screenshots = true;
+            self.measured_runs = 1;
+            self.first_run_index = 1;
+            self.series_runs = Some(1);
+            self.warmup_runs = Some(1);
+            self.time_of_day = Override::Route;
+            self.weather = Override::Route;
+            self.disable_dof = Override::Route;
         }
     }
 

@@ -639,16 +639,43 @@ pub enum Preset {
     Standard1080,
     /// 2560x1440 output, Series X base profile, otherwise as above.
     High1440,
+    PortWatchSeriesX,
+    PortWatchSeriesS,
 }
 
 impl Preset {
-    pub const ALL: [Self; 3] = [Self::Custom, Self::Standard1080, Self::High1440];
+    pub const ALL: [Self; 5] = [
+        Self::Custom, Self::Standard1080, Self::High1440, Self::PortWatchSeriesX, Self::PortWatchSeriesS,
+    ];
+
+    pub fn is_portwatch(self) -> bool {
+        matches!(self, Self::PortWatchSeriesX | Self::PortWatchSeriesS)
+    }
+
+    /// Both ray-traced shadow quality fields must match this level.
+    pub fn rt_shadow_quality(self) -> Option<&'static str> {
+        match self {
+            Self::PortWatchSeriesX => Some("Ultra"),
+            Self::PortWatchSeriesS => Some("Low"),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::PortWatchSeriesX => "PortWatch Series X",
+            Self::PortWatchSeriesS => "PortWatch Series S",
+            other => other.key(),
+        }
+    }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Custom => "custom",
             Self::Standard1080 => "1080p-standard",
             Self::High1440 => "1440p-high",
+            Self::PortWatchSeriesX => "portwatch-series-x",
+            Self::PortWatchSeriesS => "portwatch-series-s",
         }
     }
 
@@ -657,12 +684,14 @@ impl Preset {
         Self::ALL.into_iter().find(|p| p.key().eq_ignore_ascii_case(v))
     }
 
-    /// `(output size, base profile)` a standard profile requires.
-    pub fn target(self) -> Option<([u32; 2], u32)> {
+    /// Output size, base profile and optional mandatory render size.
+    pub fn target(self) -> Option<([u32; 2], u32, Option<[u32; 2]>)> {
         match self {
             Self::Custom => None,
-            Self::Standard1080 => Some(([1920, 1080], SERIES_S_PROFILE)),
-            Self::High1440 => Some(([2560, 1440], SERIES_X_PROFILE)),
+            Self::Standard1080 => Some(([1920, 1080], SERIES_S_PROFILE, None)),
+            Self::High1440 => Some(([2560, 1440], SERIES_X_PROFILE, None)),
+            Self::PortWatchSeriesX => Some(([3840, 2160], SERIES_X_PROFILE, Some([2560, 1440]))),
+            Self::PortWatchSeriesS => Some(([1920, 1080], SERIES_S_PROFILE, Some([1280, 720]))),
         }
     }
 }
@@ -792,10 +821,10 @@ impl RunFacts {
 
 /// The rules of `preset` that one snapshot decides on its own: base
 /// profile, output size and whether it is applied, motion blur, render
-/// size, applied scaling mode, no change waiting. Empty for `custom`. Part
+/// size, RT shadows, applied scaling mode, no change waiting. Empty for `custom`. Part
 /// of [`compliance`]; the `.asi` logs it before every run.
 pub fn snapshot_problems(s: &Snapshot, preset: Preset) -> Vec<String> {
-    let Some((out_target, profile_target)) = preset.target() else {
+    let Some((out_target, profile_target, render_target)) = preset.target() else {
         return Vec::new();
     };
     let mut r = Vec::new();
@@ -820,6 +849,22 @@ pub fn snapshot_problems(s: &Snapshot, preset: Preset) -> Vec<String> {
     }
     if s.render[0] == 0 || s.render[1] == 0 {
         r.push("render resolution unknown".to_owned());
+    }
+    // A port can supply the requested render size while the title reports
+    // native scaling. Check the dimensions rather than inferring the ratio.
+    if let Some(required) = render_target && s.render != required {
+        r.push(format!("render {}x{}, expected {}x{}", s.render[0], s.render[1], required[0], required[1]));
+    }
+    if let Some(required) = preset.rt_shadow_quality() {
+        for (key, label) in [
+            ("advanced.rtDirectionalShadows", "directional"),
+            ("advanced.rtLocalShadows", "local"),
+        ] {
+            let actual = s.quality(key);
+            if actual != required {
+                r.push(format!("RT {label} shadows {actual}, expected {required}"));
+            }
+        }
     }
     if s.scaling_setting() != Some(s.scaling_applied) {
         r.push(format!(
@@ -850,6 +895,7 @@ pub fn compliance(rec: &SettingsRecord, facts: &RunFacts) -> Vec<String> {
     match facts.frame_generation.detected() {
         Some(false) => {}
         Some(true) => r.push(format!("frame generation on ({})", facts.frame_generation.short())),
+        None if facts.preset.is_portwatch() => {} // Explicitly marked on the seal for manual review.
         None => r.push(format!("frame generation not verified ({})", facts.frame_generation.status)),
     }
     let start = rec.start.as_ref().ok();
@@ -890,6 +936,9 @@ pub fn seal(facts: &RunFacts, reasons: &[String]) -> String {
     }
     match facts.preset.target() {
         None => "CUSTOM / UNRANKED".to_owned(),
+        Some(_) if reasons.is_empty() && facts.preset.is_portwatch() && facts.frame_generation.detected().is_none() => {
+            format!("VALIDATED \u{b7} {} (FG not verified)", facts.preset.key().to_ascii_uppercase())
+        }
         Some(_) if reasons.is_empty() => format!("VALIDATED \u{b7} {}", facts.preset.key().to_ascii_uppercase()),
         Some(_) => format!("CUSTOM (NON-COMPLIANT: {})", reasons.join("; ")),
     }
@@ -1171,6 +1220,95 @@ pub(crate) mod tests {
             valid: true,
             invalid_reason: None,
             frame_generation: FrameGenCheck::measured(3600, 1, 3600),
+        }
+    }
+
+    #[test]
+    fn portwatch_checks_each_rt_shadow_and_rejects_unknown_levels() {
+        for (preset, level, required) in [
+            (Preset::PortWatchSeriesX, 3u32, "Ultra"),
+            (Preset::PortWatchSeriesS, 0u32, "Low"),
+        ] {
+            let mut raw = sample_raw();
+            let (output, profile, render) = preset.target().unwrap();
+            raw.output = output;
+            raw.render = render.unwrap();
+            raw.block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET + 4].copy_from_slice(&profile.to_le_bytes());
+            put(&mut raw.block, "video.resolutionFullscreen", &[output[0].to_le_bytes(), output[1].to_le_bytes()].concat());
+            put(&mut raw.block, "advanced.rtDirectionalShadows", &level.to_le_bytes());
+            put(&mut raw.block, "advanced.rtLocalShadows", &level.to_le_bytes());
+            let good = Snapshot::decode(&raw).unwrap();
+            assert!(snapshot_problems(&good, preset).is_empty());
+            for (key, label) in [("advanced.rtDirectionalShadows", "directional"), ("advanced.rtLocalShadows", "local")] {
+                for (other, text) in [(2u32, "High"), (99, "99")] {
+                    put(&mut raw.block, key, &other.to_le_bytes());
+                    let bad = Snapshot::decode(&raw).unwrap();
+                    let expected = format!("RT {label} shadows {text}, expected {required}");
+                    assert_eq!(snapshot_problems(&bad, preset), std::slice::from_ref(&expected));
+                    for old in [Preset::Standard1080, Preset::High1440, Preset::Custom] {
+                        assert_eq!(snapshot_problems(&bad, old), snapshot_problems(&good, old));
+                    }
+                    let mut rec = SettingsRecord {
+                        start: Ok(bad.clone()), end: Ok(bad.clone()), prewarm: Some(prewarm_for(&bad)),
+                    };
+                    let f = facts(preset);
+                    assert_eq!(compliance(&rec, &f), [expected]);
+                    assert_eq!(rec.to_json(&f)["compliance"]["rated"], false);
+                    rec.start = Ok(good.clone());
+                    rec.prewarm = Some(prewarm_for(&good));
+                    assert_eq!(rec.to_json(&f)["compliance"]["rated"], false);
+                }
+                put(&mut raw.block, key, &level.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn portwatch_checks_both_sizes_and_fg_independently_of_the_scaling_preset() {
+        for (preset, out, render, profile) in [
+            (Preset::PortWatchSeriesX, [3840u32, 2160u32], [2560, 1440], SERIES_X_PROFILE),
+            (Preset::PortWatchSeriesS, [1920, 1080], [1280, 720], SERIES_S_PROFILE),
+        ] {
+            let mut raw = sample_raw();
+            raw.block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET+4].copy_from_slice(&profile.to_le_bytes());
+            raw.output = out;
+            raw.render = render;
+            put(&mut raw.block, "video.resolutionFullscreen", &[out[0].to_le_bytes(), out[1].to_le_bytes()].concat());
+            let rt = if preset == Preset::PortWatchSeriesX { 3u32 } else { 0 };
+            put(&mut raw.block, "advanced.rtDirectionalShadows", &rt.to_le_bytes());
+            put(&mut raw.block, "advanced.rtLocalShadows", &rt.to_le_bytes());
+            let scaled = Snapshot::decode(&raw).unwrap();
+            assert!(snapshot_problems(&scaled, preset).is_empty());
+            // Both ports report Mode1o1 with the right sizes, including DLSS.
+            put(&mut raw.block, "advanced.scalingMode", &0u32.to_le_bytes());
+            raw.scaling_applied = 0;
+            let s = Snapshot::decode(&raw).unwrap();
+            let mut rec = SettingsRecord { start: Ok(s.clone()), end: Ok(s.clone()), prewarm: Some(prewarm_for(&s)) };
+            let mut f = facts(preset);
+            assert_eq!(Preset::parse(preset.key()), Some(preset));
+            assert_eq!(rec.to_json(&f)["compliance"]["rated"], true);
+            f.frame_generation = FrameGenCheck::unavailable("access denied");
+            let doc = rec.to_json(&f);
+            assert_eq!(doc["compliance"]["rated"], true);
+            assert!(doc["seal"].as_str().unwrap().ends_with("(FG not verified)"));
+            f.frame_generation = FrameGenCheck::measured(7200, 1, 3600);
+            assert_eq!(rec.to_json(&f)["compliance"]["rated"], false);
+            let mut other = s.clone();
+            other.render = [1920, 1088];
+            assert_eq!(snapshot_problems(&other, preset), [format!(
+                "render 1920x1088, expected {}x{}", render[0], render[1]
+            )]);
+            assert!(snapshot_problems(&other, Preset::Standard1080).iter().all(|r| !r.starts_with("render ")));
+            rec.end = Ok(other);
+            assert_eq!(rec.to_json(&facts(preset))["compliance"]["rated"], false);
+            let mut bad = s;
+            bad.scaling_applied = 2;
+            bad.base_profile = 0;
+            bad.output = [800, 600];
+            let errors = snapshot_problems(&bad, preset).join(" ");
+            for what in ["scaling mode Mode1o1 not applied", "base profile", "output"] {
+                assert!(errors.contains(what), "{errors}");
+            }
         }
     }
 

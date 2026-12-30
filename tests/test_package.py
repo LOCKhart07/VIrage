@@ -1,10 +1,17 @@
 """Unit tests for release packaging helpers (package.py)."""
 
+import tomllib
 from pathlib import Path
 
 import pytest
 
 import package
+
+
+def test_release_versions_match():
+    python = tomllib.loads((package.ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    rust = tomllib.loads((package.ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    assert python["project"]["version"] == rust["workspace"]["package"]["version"]
 
 
 class _FakeDistFile:

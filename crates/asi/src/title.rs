@@ -729,6 +729,69 @@ pub mod startup {
     pub const GLOBALS: [(usize, usize); 3] = [(THREADS, 8), (THREAD_COUNT, 2), (CAM_DIRECTOR, 8)];
 }
 
+/// The title's cinematic idle camera: it comes when nobody has touched the
+/// controls for a while, also while VIrage drives the camera, with black bars
+/// and depth of field (#178). The gameplay camera director counts the time
+/// without input in milliseconds, sets the count to 0 on input and compares it
+/// with a limit once a frame; the camera director for cinematics copies the
+/// answer. VIrage sets the count to 0 as input does.
+///
+/// `CAM::_TRIGGER_CINEMATIC_CAM_EXIT` (`0x143CD9730`) does not end this
+/// camera: it only leaves the cinematic mode the player switched on.
+pub mod idle {
+    use super::CodeSite;
+
+    /// The gameplay camera director (pointer).
+    pub const DIRECTOR: usize = 0x099F_ECE8;
+    /// `u32` milliseconds without input.
+    pub const TIMER: usize = 0xA7C;
+    /// `u8`: over the limit, the idle camera shows.
+    pub const ACTIVE: usize = 0xA90;
+
+    /// `FUN_145073C10`: `mov rax,[rip+d32]; ret`, the director.
+    pub const DIRECTOR_GETTER: CodeSite = CodeSite {
+        name: "idle:gameplay camera director getter",
+        rva: 0x0507_3C10,
+        bytes: &[0x48, 0x8B, 0x05, 0xD1, 0xB0, 0x98, 0x04, 0xC3],
+    };
+
+    /// `FUN_14420DE10` `+0x5E`: on input the count is set to 0, else the
+    /// frame's milliseconds are added.
+    pub const COUNT: CodeSite = CodeSite {
+        name: "idle:FUN_14420DE10+0x5E",
+        rva: 0x0420_DE6E,
+        bytes: &[
+            0x31, 0xFF, 0xC7, 0x86, 0x7C, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEB, 0x1F, 0xB9, 0x01, 0x00,
+            0x00, 0x00, 0xE8, 0xFA, 0x6C, 0x7D, 0xFD, 0x89, 0xC7, 0x03, 0xBE, 0x7C, 0x0A, 0x00, 0x00, 0x89, 0xBE,
+            0x7C, 0x0A, 0x00, 0x00,
+        ],
+    };
+
+    /// `FUN_14420DE10` `+0xE7`: the count against the limit.
+    pub const COMPARE: CodeSite = CodeSite {
+        name: "idle:FUN_14420DE10+0xE7",
+        rva: 0x0420_DEF7,
+        bytes: &[0x3B, 0x3C, 0x10, 0x0F, 0x97, 0x86, 0x90, 0x0A, 0x00, 0x00],
+    };
+
+    /// `FUN_140C75A10` `+0x23`: the cinematic side reads the answer from the
+    /// object [`DIRECTOR_GETTER`] returns, so it is the same object.
+    pub const COPY: CodeSite = CodeSite {
+        name: "idle:FUN_140C75A10+0x23",
+        rva: 0x00C7_5A33,
+        bytes: &[
+            0xE8, 0xD8, 0xE1, 0x3F, 0x04, 0x8A, 0x80, 0x90, 0x0A, 0x00, 0x00, 0x40, 0x80, 0xE7, 0xFB, 0xC0, 0xE0,
+            0x02, 0x40, 0x08, 0xC7,
+        ],
+    };
+
+    /// Every site keeping the idle camera away depends on.
+    pub const SITES: [CodeSite; 4] = [DIRECTOR_GETTER, COUNT, COMPARE, COPY];
+
+    /// The `.data` globals it reads (with width).
+    pub const GLOBALS: [(usize, usize); 1] = [(DIRECTOR, 8)];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,12 +806,13 @@ mod tests {
             .chain(ANCHORS)
             .chain(settings::SITES)
             .chain(startup::SITES)
+            .chain(idle::SITES)
             .collect();
         let bytes: usize = all.iter().map(|s| s.bytes.len()).sum();
         // Every byte literal of this file belongs to one of these sites.
         let source = include_str!("title.rs");
         assert_eq!(source.matches(concat!("bytes: ", "&[")).count(), all.len());
-        assert_eq!((all.len(), bytes), (29, 1322));
+        assert_eq!((all.len(), bytes), (33, 1399));
         let readme = include_str!("../../../README.md").replace("\r\n", "\n").replace('\n', " ");
         let claim = format!("{} byte sequences copied from the game executable ({bytes} bytes in total)", all.len());
         assert!(readme.contains(&claim), "README legal notice must say: {claim}");
@@ -996,6 +1060,45 @@ mod tests {
         assert_eq!((rip(&DIRECTOR_GETTER, 3, 7), DIRECTOR_GETTER.bytes[7]), (CAM_DIRECTOR, 0xC3));
         // The story script's hash is the title's joaat of its name.
         assert_eq!(crate::startup::joaat("story000"), STORY000);
+    }
+
+    #[test]
+    fn idle_sites_prove_every_address_and_offset() {
+        use idle::*;
+        assert!(has(&DIRECTOR_GETTER, 0, &[0x48, 0x8B, 0x05])); // mov rax,[rip+d32]
+        assert_eq!((rip(&DIRECTOR_GETTER, 3, 7), DIRECTOR_GETTER.bytes[7]), (DIRECTOR, 0xC3));
+        assert!(has(&COUNT, 2, &[0xC7, 0x86])); // mov dword [rsi+d32],0
+        assert_eq!((imm(&COUNT, 4), imm(&COUNT, 8)), (TIMER, 0));
+        assert!(has(&COUNT, 26, &[0x03, 0xBE])); // add edi,[rsi+d32]
+        assert!(has(&COUNT, 32, &[0x89, 0xBE])); // mov [rsi+d32],edi
+        assert_eq!((imm(&COUNT, 28), imm(&COUNT, 34)), (TIMER, TIMER));
+        assert!(has(&COMPARE, 0, &[0x3B, 0x3C, 0x10, 0x0F, 0x97, 0x86])); // cmp edi,[rax+rdx]; seta [rsi+d32]
+        assert_eq!(imm(&COMPARE, 6), ACTIVE);
+        assert_eq!((COPY.bytes[0], rip(&COPY, 1, 5)), (0xE8, DIRECTOR_GETTER.rva));
+        assert!(has(&COPY, 5, &[0x8A, 0x80])); // mov al,[rax+d32]
+        assert_eq!(imm(&COPY, 7), ACTIVE);
+    }
+
+    #[test]
+    fn idle_sites_and_globals_lie_in_their_sections() {
+        let others: Vec<CodeSite> = [COMMIT_RENDERED_FRAME, SCR_THREAD_UPDATE_ALL]
+            .into_iter()
+            .chain(CALLED_SITES)
+            .chain(ANCHORS)
+            .chain(settings::SITES)
+            .chain(startup::SITES)
+            .collect();
+        for (i, s) in idle::SITES.iter().enumerate() {
+            assert!(s.rva >= TEXT.0 && s.rva + s.bytes.len() <= TEXT.1, "{}", s.name);
+            assert!(s.name.starts_with("idle:") && s.bytes.len() >= 5, "{}", s.name);
+            let overlaps = |o: &CodeSite| s.rva < o.rva + o.bytes.len() && o.rva < s.rva + s.bytes.len();
+            assert!(!others.iter().any(overlaps), "{}", s.name);
+            assert!(!idle::SITES[i + 1..].iter().any(overlaps), "{}", s.name);
+        }
+        for (rva, width) in idle::GLOBALS {
+            assert!(rva >= DATA.0 && rva + width <= DATA.1 && rva % width == 0, "{rva:#x}");
+            assert!(!DATA_GLOBALS.iter().chain(&settings::GLOBALS).chain(&startup::GLOBALS).any(|g| g.0 == rva), "{rva:#x}");
+        }
     }
 
     #[test]

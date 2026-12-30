@@ -27,10 +27,14 @@ use windows_sys::Win32::System::Threading::GetActiveProcessorCount;
 
 #[cfg_attr(target_os = "linux", path = "background_linux.rs")]
 pub mod background;
+#[cfg_attr(target_os = "linux", path = "gpu_linux.rs")]
+pub mod gpu;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{logical_cores, qpc_frequency, qpc_now};
+#[cfg(windows)]
+pub mod shader_heap;
 
 /// The full path of a DLL in the Windows system folder (NUL-terminated UTF-16).
 #[cfg(windows)]

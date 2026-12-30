@@ -14,23 +14,40 @@ keeps its meaning once published; new causes get new numbers.
 | 0 | | Every pass completed |
 | 1 | `internal` | Failure without a more specific code; read `reason` |
 | 2 | `usage` | Invalid command line, track or local files. No run directory, so no `run.json` |
-| 3 | | `status` is `contaminated`: every pass finished, under too much background load |
+| 3 | | `status` is `contaminated`: every pass finished, under too much background load, or with too few load samples to tell (`reason` then says so, see [Results](results.md#runner-launches)) |
 | 4 | `cancelled` | Interrupted by the operator |
 | 10 | `scenario_error` | v0.7 only: `virage.dll` stopped the flight; `failure.event` is the [scenario error](#scenario-errors) |
 | 11 | `startup_timeout` | The first pass did not end in time (`--startup-timeout`, plus the pass and 90 s) |
 | 12 | `scenario_timeout` | A later pass did not end in time (the pass and 90 s after the previous one) |
-| 13 | `game_exited` | The game process ended; `failure.game_exit_code` is its exit code |
+| 13 | `game_exited` | The game ended with an error; `failure.game_exit_code` is the exit code of [the process that ran the title](#which-process-is-the-game) |
 | 14 | `frames_stalled` | v0.7 only: no frame presented for 12 s during a capture |
 | 15 | `save_failed` | The port could not write a game save |
 | 16 | `host_busy` | Background load stayed above the limits before the launch |
-| 17 | `scenario_mismatch` | A run document is not the pass it stands for: its pass note names another pass, another track hash, or no track (v0.7: the events did not match the track) |
+| 17 | `scenario_mismatch` | A run document is not the pass it stands for: its pass note names another pass, another track hash, or no track. Or the game started again in a new process after a pass was recorded (v0.7: the events did not match the track) |
 | 18 | `frame_data` | The game ended normally without a run document for every pass, or one is unreadable |
 | 19 | `tooling` | Load counters, Windows Performance Recorder or process cleanup failed |
-| 20 | `hook_not_loaded` | `virage.dll` is not in the game: no `virage-loaded.txt` in the run folder 90 s after launch, or the runner could not load it into the port. Check that the port runs the game, then try `--load-dlls-env` or `--mods-dir` (see [Other ports](usage.md#other-ports)) |
+| 20 | `hook_not_loaded` | `virage.dll` is not in the game: no `virage-loaded.txt` in the run folder 90 s after launch (`--hook-timeout`), or the runner could not load it into the port. Check that the port runs the game, then try `--load-dlls-env`, `--mods-dir` or `--inject-early` (see [Other ports](usage.md#other-ports)) |
 | 21 | `run_invalid` | The VIrage DLL rejected a measured run (verifier, cancelled series, a result it could not write). `failure.game_exit_code` is 21, or `failure.pass` names the pass whose run document is not valid |
 | 22 | `setup_failed` | The VIrage DLL could not start: route missing, game build not verified, hooks refused. `failure.game_exit_code` is 22 |
 
 `failure.pass` is the 1-based pass that was running, when there was one.
+
+### Which process is the game
+
+The process that runs the title decides when the run ends and with which exit
+code: the one a thread runs the title's code in, or that holds `virage.dll`. It
+need not be the process `record.py` started:
+
+| What happens | The run |
+| --- | --- |
+| A launcher starts the engine and ends | Goes on until the engine ends, and takes the engine's exit code |
+| An engine starts itself again in a new process and ends, before a pass was recorded | Goes on with the new process, which has 90 s to run the title. After a recorded pass: `scenario_mismatch` |
+| The engine ends, its launcher stays open | Ends with the engine's exit code: after 10 s when every pass is recorded or the code is 21 or 22, else after 90 s, as the launcher may start the engine again |
+| The started process ends with an error before any process ran the title | Ends with that code (`game_exited`) |
+
+When the runner cannot tell which process runs the title, the run ends once the
+started process and all it started have ended, with the exit code of the last
+one. If every pass is recorded by then, it waits 10 s at most.
 
 ## One table for every launcher
 

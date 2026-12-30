@@ -85,6 +85,7 @@ fn frames(seed: u64, p: &Profile, route: &FlightRoute, spline: &ArcSpline) -> (V
 fn telemetry(p: &Profile, seed: u64) -> Telemetry {
     let mut rng = Lcg(seed);
     Telemetry {
+        gpu: Default::default(),
         source: "dxgi+psapi".into(),
         adapter: "Synthetic GPU 8 GB".into(),
         vram_budget_mb: Some(7372.0),
@@ -183,6 +184,7 @@ fn run(side: &str, index: u32, prewarm: bool, p: &Profile, seed: u64) -> ReportR
         doc,
         frames: rows,
         verified: Some(check.passed()),
+        snapshot_dir: None,
         collectors: Vec::new(),
     }
 }

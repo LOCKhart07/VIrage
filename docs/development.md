@@ -8,6 +8,7 @@
 | [prepare_tools.py](../prepare_tools.py) | Build `virage.dll` (the VIrage DLL, `crates/asi`, headless) and `VIrage-App.exe` with `cargo` into `local/tools` |
 | [tracks/](../tracks/) | Built-in routes, timing and starting conditions |
 | [virage/inject.py](../virage/inject.py) | Load `virage.dll` into the running port |
+| [virage/tree.py](../virage/tree.py) | The game's processes: the started one and every one it starts |
 | [path_tool.py](../path_tool.py) | Clean a camera recording into a track's `[path]` (recordings of v0.7's route scout; the recorder comes back in v1.1, #106) |
 | [package.py](../package.py) | Build the release files: zip, wheel and sources |
 | [hatch_build.py](../hatch_build.py) | Put the built tools in the wheel |
@@ -92,7 +93,10 @@ At any time after loading the DLL, a port can register `virage_set_pre_exit_call
 A release holds `virage-v<version>-win-x64.zip`, the wheel for PyPI, the sources
 of everything in them and `SHA256SUMS`. Publish the source archive with the binaries.
 
-1. Set `version` in `pyproject.toml`, run `uv lock` and merge to `main`.
+1. Set the same version in `[project]` in `pyproject.toml` and `[workspace.package]`
+   in `Cargo.toml`. Run `uv lock` and `cargo check --workspace`, then commit
+   both manifests and both lockfiles. Check that the runner, the App and the
+   mod report the same version before merging to `main`.
 2. Push the tag `v<version>` on that commit. The
    [release workflow](../.github/workflows/release.yml) runs CI, then creates a
    **draft** release with the package CI checked and a provenance attestation.

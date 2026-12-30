@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use virage_model::{folder, settings, verify};
 use serde_json::Value;
+use virage_model::{folder, settings, verify};
 
 use crate::{ReportArgs, VerifyArgs, build_report, name_of, now_utc, verify_folder};
 
@@ -67,7 +67,9 @@ pub struct ReportOutcome {
 fn format_value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        Value::Array(a) if a.len() == 2 && a.iter().all(Value::is_u64) => format!("{}x{}", a[0], a[1]),
+        Value::Array(a) if a.len() == 2 && a.iter().all(Value::is_u64) => {
+            format!("{}x{}", a[0], a[1])
+        }
         other => other.to_string(),
     }
 }
@@ -142,7 +144,10 @@ pub fn inspect_series_folder(dir: &Path) -> Option<SeriesRow> {
         if !is_warmup {
             let valid = doc.get("valid") == Some(&Value::Bool(true));
             let seal = settings::seal_of(doc).map(str::to_owned);
-            let intro = doc.get("story_intro").and_then(Value::as_str).map(str::to_owned);
+            let intro = doc
+                .get("story_intro")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let upsc_arr = doc
                 .get("upscalers")
                 .filter(|u| !u.is_null())
@@ -203,7 +208,12 @@ pub fn inspect_series_folder(dir: &Path) -> Option<SeriesRow> {
     }
 
     let (seals, upscaler_set, upscalers_probed, intro_set) = if valid_runs > 0 {
-        (valid_seals, valid_upscalers, valid_upscalers_probed, valid_intros)
+        (
+            valid_seals,
+            valid_upscalers,
+            valid_upscalers_probed,
+            valid_intros,
+        )
     } else {
         (all_seals, all_upscalers, all_upscalers_probed, all_intros)
     };
@@ -231,7 +241,11 @@ pub fn inspect_series_folder(dir: &Path) -> Option<SeriesRow> {
     Some(SeriesRow {
         dir: dir.to_path_buf(),
         name: folder_name,
-        route: if route.is_empty() { "?".to_owned() } else { route },
+        route: if route.is_empty() {
+            "?".to_owned()
+        } else {
+            route
+        },
         valid_runs,
         measured_runs,
         has_prewarm,
@@ -303,6 +317,9 @@ pub fn compare_selected_settings(rows: &[SeriesRow]) -> Option<ComparisonPreview
 
     for row in &checked {
         sides.push(row.name.clone());
+        if let Some(cap)=row.valid_docs.iter().find_map(|(_,d)|virage_model::report::suspected_cap(d)) {
+            warnings.push(format!("{} · Possible {cap} fps limit. Compare uncapped runs.",row.name));
+        }
         routes.insert(row.route.as_str());
         for h in &row.route_sha256 {
             route_hashes.insert(h.as_str());
@@ -322,13 +339,19 @@ pub fn compare_selected_settings(rows: &[SeriesRow]) -> Option<ComparisonPreview
             }
         }
     }
+    if checked.iter().flat_map(|r|r.valid_docs.iter().map(|(_,d)|d["native_mode"].as_str().unwrap_or("standard or unknown"))).collect::<BTreeSet<_>>().len()>1 {
+        warnings.push("Different native launch modes or an unrecorded mode. Check each build.".into());
+    }
     if routes.len() > 1 {
         warnings.push(format!(
             "Different routes selected: {}",
             routes.into_iter().collect::<Vec<_>>().join(" vs ")
         ));
     } else if route_hashes.len() > 1 {
-        warnings.push("Selected folders share a route name but have different route SHA-256 hashes".to_owned());
+        warnings.push(
+            "Selected folders share a route name but have different route SHA-256 hashes"
+                .to_owned(),
+        );
     }
     if upscalers.len() > 1 {
         warnings.push(format!(
@@ -349,7 +372,10 @@ pub fn compare_selected_settings(rows: &[SeriesRow]) -> Option<ComparisonPreview
     let verdict = if !unknown.is_empty() {
         settings::UNKNOWN.to_owned()
     } else {
-        cmp["verdict"].as_str().unwrap_or(settings::UNKNOWN).to_owned()
+        cmp["verdict"]
+            .as_str()
+            .unwrap_or(settings::UNKNOWN)
+            .to_owned()
     };
     let compared_sides: Vec<String> = cmp["compared"]
         .as_array()
@@ -375,7 +401,11 @@ pub fn compare_selected_settings(rows: &[SeriesRow]) -> Option<ComparisonPreview
 
     Some(ComparisonPreview {
         verdict,
-        sides: if compared_sides.is_empty() { sides } else { compared_sides },
+        sides: if compared_sides.is_empty() {
+            sides
+        } else {
+            compared_sides
+        },
         differences,
         unknown,
         warnings,
@@ -384,7 +414,10 @@ pub fn compare_selected_settings(rows: &[SeriesRow]) -> Option<ComparisonPreview
 
 /// Generates one offline `report.html` comparing `folders` via the exact CLI
 /// verification and rendering pipeline.
-pub fn generate_report_for_folders(folders: &[PathBuf], out: &Path) -> Result<ReportOutcome, String> {
+pub fn generate_report_for_folders(
+    folders: &[PathBuf],
+    out: &Path,
+) -> Result<ReportOutcome, String> {
     if folders.is_empty() {
         return Err("select at least one series folder first".to_owned());
     }
@@ -447,14 +480,22 @@ mod tests {
         rows[0].story_intro = "not_running, unknown".to_owned();
         rows[0].story_intro_running = false;
         let cmp = compare_selected_settings(&rows).expect("2 selected rows produce comparison");
-        assert!(cmp.warnings.is_empty(), "{:?}", cmp.warnings);
+        assert_eq!(cmp.warnings.len(),2,"{:?}",cmp.warnings);
+        for fps in [48,60] {
+            assert!(cmp.warnings.iter().any(|w|w.contains(&format!("Possible {fps} fps limit")) && !w.contains("story_intro")));
+        }
 
         // A side with zero valid measured docs must force SETTINGS UNKNOWN, not SINGLE RUN.
         let mut empty_side = rows[1].clone();
         empty_side.valid_docs.clear();
         let cmp_unknown = compare_selected_settings(&[rows[0].clone(), empty_side]).unwrap();
         assert_eq!(cmp_unknown.verdict, settings::UNKNOWN);
-        assert!(cmp_unknown.unknown.iter().any(|u| u.contains("no valid measured runs")));
+        assert!(
+            cmp_unknown
+                .unknown
+                .iter()
+                .any(|u| u.contains("no valid measured runs"))
+        );
 
         // One-click report.html generation.
         let out = root.join("ab_report.html");
@@ -475,12 +516,15 @@ mod tests {
         // invalid run's `story_intro: "running"` or seal must not pollute valid runs.
         assert_eq!(rows[0].upscalers, "—");
         let run1_path = side_a.join("run_01.json");
-        let mut r1: Value = serde_json::from_str(&std::fs::read_to_string(&run1_path).unwrap()).unwrap();
-        r1["upscalers"] = serde_json::json!({ "detected": ["DLSS"], "modules": ["nvngx_dlss.dll"] });
+        let mut r1: Value =
+            serde_json::from_str(&std::fs::read_to_string(&run1_path).unwrap()).unwrap();
+        r1["upscalers"] =
+            serde_json::json!({ "detected": ["DLSS"], "modules": ["nvngx_dlss.dll"] });
         r1["story_intro"] = serde_json::json!("not_running");
         std::fs::write(&run1_path, serde_json::to_string_pretty(&r1).unwrap()).unwrap();
         let run2_path = side_a.join("run_02.json");
-        let mut r2: Value = serde_json::from_str(&std::fs::read_to_string(&run2_path).unwrap()).unwrap();
+        let mut r2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&run2_path).unwrap()).unwrap();
         r2["upscalers"] = serde_json::json!({ "detected": [], "modules": [] });
         r2["story_intro"] = serde_json::json!("not_running");
         std::fs::write(&run2_path, serde_json::to_string_pretty(&r2).unwrap()).unwrap();
@@ -490,7 +534,11 @@ mod tests {
         r3["valid"] = serde_json::json!(false);
         r3["story_intro"] = serde_json::json!("running");
         r3["settings"]["seal"] = serde_json::json!("CUSTOM (NON-COMPLIANT: invalid)");
-        std::fs::write(side_a.join("run_03.json"), serde_json::to_string_pretty(&r3).unwrap()).unwrap();
+        std::fs::write(
+            side_a.join("run_03.json"),
+            serde_json::to_string_pretty(&r3).unwrap(),
+        )
+        .unwrap();
 
         let inspected = inspect_series_folder(&side_a).unwrap();
         assert_eq!(inspected.upscalers, "DLSS, none");
@@ -503,7 +551,8 @@ mod tests {
 
     #[test]
     fn companion_app_accepts_legacy_benchflight_0_1_folder_and_ignores_virage_0_7_run_json() {
-        let root = std::env::temp_dir().join(format!("bf-gui-legacy-v01-v07-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("bf-gui-legacy-v01-v07-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let legacy_dir = root.join("20261213-120000Z_city_60s_legacy");
         let new_dir = root.join("20261223-090000Z_city_60s_v1");
@@ -524,15 +573,20 @@ mod tests {
         for name in ["run_01.json", "run_02.json"] {
             let json_path = legacy_dir.join(name);
             let csv_path = legacy_dir.join(name.replace(".json", ".csv"));
-            let csv = std::fs::read_to_string(&csv_path)
-                .unwrap()
-                .replacen("# virage_csv: 1\n", "# benchflight_csv: 1\n", 1);
+            let csv = std::fs::read_to_string(&csv_path).unwrap().replacen(
+                "# virage_csv: 1\n",
+                "# benchflight_csv: 1\n",
+                1,
+            );
             std::fs::write(&csv_path, &csv).unwrap();
-            let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+            let mut doc: Value =
+                serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
             doc["schema"] = serde_json::json!(virage_model::report::LEGACY_RUN_SCHEMA);
             doc["mod"] = serde_json::json!({ "name": "BenchFlight", "version": "0.1.0" });
-            doc["integrity"]["csv_sha256"] = serde_json::json!(virage_model::report::sha256_hex(csv.as_bytes()));
-            doc["integrity"]["report_sha256"] = serde_json::json!(virage_model::report::report_sha256(&doc));
+            doc["integrity"]["csv_sha256"] =
+                serde_json::json!(virage_model::report::sha256_hex(csv.as_bytes()));
+            doc["integrity"]["report_sha256"] =
+                serde_json::json!(virage_model::report::report_sha256(&doc));
             std::fs::write(&json_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
             legacy_docs.push((name.to_owned(), doc));
         }
