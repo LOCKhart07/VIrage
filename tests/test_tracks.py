@@ -13,6 +13,8 @@ BUILT_IN = sorted(TRACKS.rglob("*.toml"))
 # earlier results cannot be compared.
 REFERENCE_SHA256 = "8bb86e64be52d571f7046cf4dd6a2768a941fc51b1c5cd8e7c871d387b84d2e4"
 
+PORTWATCH_SHORT_SHA256 = "84679da35b802602abe735b88a9d6f6fb89811965b9e6c9e3be9c765e7b19584"
+
 
 @pytest.mark.parametrize("path", BUILT_IN, ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_built_in_track_loads(path):
@@ -34,6 +36,17 @@ def test_reference_is_unchanged():
     assert [p.seconds for p in passes if p.part == "fast-drive"] == [206, 140]
     assert {p.flight_motion for p in passes} == {"camera"}
     assert {p.track_sha256 for p in passes} == {REFERENCE_SHA256}
+
+
+def test_portwatch_short_is_the_downtown_pass_of_the_reference():
+    [short] = read_track(TRACKS / "portwatch-short.toml")
+    assert (short.part, short.seconds) == ("vice-city-downtown-1", 60)
+    assert short.track_sha256 == PORTWATCH_SHORT_SHA256
+    full = read_track(TRACKS / "virage-reference.toml")[1]
+    assert short.track_sha256 != full.track_sha256
+    # The same flight in every respect but the track it belongs to.
+    same = {"track": full.track, "track_sha256": full.track_sha256}
+    assert vars(short) | same == vars(full)
 
 
 def test_valid_track(write_track):

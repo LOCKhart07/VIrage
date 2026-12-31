@@ -463,8 +463,8 @@ impl Config {
 
     /// Apply after INI and environment parsing so option order cannot change the run.
     pub fn apply_portwatch(&mut self) {
-        if self.preset.is_portwatch() {
-            self.route = crate::track::REFERENCE_PATH.into();
+        if let Some(track) = self.preset.portwatch_track() {
+            self.route = track.path.into();
             self.proof_screenshots = true;
             self.measured_runs = 1;
             self.first_run_index = 1;

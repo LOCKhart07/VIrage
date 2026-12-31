@@ -7,6 +7,7 @@ conditions and one or more measured passes. Use `--track atlantic`,
 | Built-in track | Passes |
 | --- | --- |
 | [VIrage reference](../tracks/virage-reference.toml) | The common baseline, flown by the camera alone (`motion = "camera"`): four zones from [`tracks/zones/`](../tracks/zones/), about 300 m at 5 m/s each (51–60 s), then a recorded walk through Jason's house (46 s), half at 12:00 and half at 22:00; then a fast drive of 8.6 km twice, at 150 km/h (206 s) and at 220 km/h (140 s), each half at 12:00 and half at 22:00 |
+| [PortWatch short](../tracks/portwatch-short.toml) | Only the downtown zone of the reference, 300 m at 5 m/s (60 s), half at 12:00 and half at 22:00. For the [short PortWatch presets](portwatch.md#short-runs) |
 | [Atlantic](../tracks/atlantic.toml) | Five-minute solo flyover at 22:00 |
 | [Atlantic day and night](../tracks/atlantic-day-night.toml) | The same route at 12:00 and 22:00, with the same weather |
 

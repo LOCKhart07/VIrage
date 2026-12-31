@@ -1,0 +1,11 @@
+# PortWatch short run: only the downtown zone of virage-reference, on the same line,
+# at the same speed and with the same change from 12:00 to 22:00. For testers who cannot
+# spare the full reference. Its results stand on their own: in the reference this zone
+# is the second pass of a longer session, so never mix the two.
+
+[override]
+motion = "camera"
+camera_nudge_s = 25
+
+[[include]]
+track = "zones/vice-city-downtown-1"

@@ -142,7 +142,7 @@ VIrage reads the game's real in-memory settings at the start and end of every ru
 | `1080p-standard` | 1920×1080 | Series S | Motion Blur off, Frame Generation off, valid prewarm run, no mid-run changes |
 | `1440p-high` | 2560×1440 | Series X | Motion Blur off, Frame Generation off, valid prewarm run, no mid-run changes |
 
-[PortWatch Series X and S](docs/portwatch.md) check render and output resolution and both RT shadow levels (Ultra on X, Low on S). Each preset runs all seven reference passes with prewarm.
+[PortWatch Series X and S](docs/portwatch.md) check render and output resolution and both RT shadow levels (Ultra on X, Low on S). Each preset runs all seven reference passes with prewarm. The short variants fly only the downtown pass, for a test of about 4 minutes.
 
 When comparing two runs in `report.html` or the Companion App, identical settings show **`FAIR MATCH (Identical Settings)`**, while any difference lists **`SETTINGS MISMATCH`** with the exact changed options.
 

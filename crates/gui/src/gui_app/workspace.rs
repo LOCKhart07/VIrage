@@ -574,6 +574,9 @@ impl CompanionApp {
         } else {
             format!("{n} builds")
         };
+        if s.preset.is_portwatch_short() {
+            return format!("1 pass · {builds} · about {} min", 4 * n);
+        }
         if s.preset.is_portwatch() {
             return format!("7 passes · {builds} · about {} min", 25 * n);
         }
@@ -982,9 +985,9 @@ impl CompanionApp {
         let before = self.config.settings.clone();
         let s = &mut self.config.settings;
         let mut pic = match s.preset {
-            Preset::Standard1080 | Preset::PortWatchSeriesS => 0,
+            Preset::Standard1080 | Preset::PortWatchSeriesS | Preset::PortWatchShortSeriesS => 0,
             Preset::High1440 => 1,
-            Preset::PortWatchSeriesX => 2,
+            Preset::PortWatchSeriesX | Preset::PortWatchShortSeriesX => 2,
             _ => 3,
         };
         let mut kind = if s.preset.is_portwatch() {
@@ -1036,38 +1039,55 @@ impl CompanionApp {
             });
         }
         if (pic, kind) != (old_pic, old_kind) {
-            s.select_preset(match (kind, pic) {
+            // Another picture keeps the chosen PortWatch length.
+            let short = s.preset.is_portwatch_short();
+            let next = match (kind, pic) {
                 (2, _) => Preset::Custom,
                 (1, 0) => Preset::PortWatchSeriesS,
                 (1, _) => Preset::PortWatchSeriesX,
                 (_, 0) => Preset::Standard1080,
                 _ => Preset::High1440,
-            });
+            };
+            s.select_preset(next.with_portwatch_length(short));
         }
         ui.add_space(18.);
         heading(ui, p, "Length");
         if s.preset.is_portwatch() {
-            ui.label(
-                "PortWatch reference   ·   7 passes   ·   1 warm-up and 1 measured run per pass",
-            );
+            let length = usize::from(s.preset.is_portwatch_short());
+            if let Some(i) = segments(
+                ui,
+                p,
+                &["Full\n7 passes · 25 min", "Short\nDowntown · 4 min"],
+                length,
+                52.,
+            ) {
+                s.select_preset(s.preset.with_portwatch_length(i == 1));
+            }
+            let short = s.preset.is_portwatch_short();
             small(
                 ui,
                 p,
-                "About 25 minutes per build on the reference system. Turn off motion blur and frame generation.",
+                if short {
+                    "1 warm-up and 1 measured run. Compare short runs only with short runs. Turn off motion blur and frame generation."
+                } else {
+                    "1 warm-up and 1 measured run per pass. Times are from the reference system. Turn off motion blur and frame generation."
+                },
             );
-            ui.horizontal_wrapped(|ui| {
-                for label in [
-                    "Abismo Key Road",
-                    "Downtown",
-                    "Atlantic Coast",
-                    "Port Gellhorn",
-                    "Jason’s House",
-                    "150 km/h",
-                    "220 km/h",
-                ] {
-                    ui.label(RichText::new(label).color(p.text_secondary).size(12.));
-                }
-            });
+            if !short {
+                ui.horizontal_wrapped(|ui| {
+                    for label in [
+                        "Abismo Key Road",
+                        "Downtown",
+                        "Atlantic Coast",
+                        "Port Gellhorn",
+                        "Jason’s House",
+                        "150 km/h",
+                        "220 km/h",
+                    ] {
+                        ui.label(RichText::new(label).color(p.text_secondary).size(12.));
+                    }
+                });
+            }
         } else {
             let options = [
                 (r"routes\city_30s_smoke.flight", 1),
