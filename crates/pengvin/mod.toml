@@ -1,7 +1,9 @@
 name = "VIrage"
-version = "1.1.0"
-abi = "1.6"
+version = "1.1.0-pengvin.1"
+# The mod itself uses 1.12. 1.13 keeps it off PengVIn versions that refuse the `benchmark` line below.
+abi = "1.13"
 author = "VIrage contributors"
-description = "Benchmark: flies a fixed route through the city, measures every frame and writes a checked report. Ctrl+F8 starts it and cancels it."
+description = "Benchmark: flies a fixed route through the city, measures every frame and writes a checked report. Start it from PengVIn's Benchmarks page, or with Ctrl+F8 while playing; Ctrl+F8 again cancels it."
 library = "libvirage_pengvin.so"
+benchmark = true
 enabled = false

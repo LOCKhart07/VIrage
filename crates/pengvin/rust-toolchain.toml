@@ -1,0 +1,5 @@
+# The version PengVIn builds itself with, so a player's PC already has it.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

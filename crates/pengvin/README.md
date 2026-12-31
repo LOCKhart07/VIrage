@@ -1,11 +1,15 @@
 # VIrage for PengVIn
 
+**Preview build, not an official VIrage release.** PengVIn's mod catalog links
+to this branch until VIrage releases its Linux support. Problems with it belong
+to the PengVIn port, not to VIrage.
+
 VIrage's benchmark as a native mod: the same routes, camera flight, frame
 measurement, reports and verifier as `VIrage.asi`.
 
 ## Use
 
-1. Turn the mod on and start the game (mod interface 1.6 or newer).
+1. Turn the mod on and start the game (mod interface 1.13 or newer).
 2. Load a save and stand in the world, not in a menu.
 3. Press **Ctrl+F8** (the key can be changed in the settings). The route is
    flown and the player is put back. Press it again to cancel.
