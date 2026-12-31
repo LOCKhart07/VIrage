@@ -227,7 +227,7 @@ impl Fixed {
             error!("start refused: the title's frame stamps do not follow this clock, so frame times would be wrong");
             return ui::toast("VIrage cannot measure here. See VIrage.log", 6_000);
         }
-        if let Some(mut ctx) = self.context_or_told(configure) {
+        if let Ok(mut ctx) = self.context_or_told(configure) {
             info!("route {} ({} run(s))", ctx.config.route.display(), ctx.config.run_plan().len());
             ui::toast("VIrage: starting. Press the key again to cancel", 2_000);
             hooks::open();
@@ -239,8 +239,17 @@ impl Fixed {
     /// The series of a session the port started for it and ends after it:
     /// VIrage's exit code.
     fn automatic(&self, rt: &'static Runtime, hotkey: &mut Hotkey, configure: impl Fn(&mut Config)) -> u32 {
-        let Some(mut ctx) = self.context_or_told(configure) else {
-            return EXIT_SETUP_FAILED;
+        let preset = automatic::preset();
+        let configure = |c: &mut Config| {
+            configure(c);
+            c.preset = preset.unwrap_or(c.preset);
+        };
+        let mut ctx = match self.context_or_told(configure) {
+            Ok(ctx) => ctx,
+            Err(why) => {
+                automatic::refuse(why);
+                return EXIT_SETUP_FAILED;
+            }
         };
         // The runs say so, and the title's start-up scripts are ended.
         (ctx.config.auto_start, ctx.config.exit_after_run) = (true, true);
@@ -255,6 +264,12 @@ impl Fixed {
             error!("start refused: the title's frame stamps do not follow this clock, so frame times would be wrong");
             return EXIT_SETUP_FAILED;
         }
+        // Nobody is there to stop a long series that cannot be sealed.
+        if let Some(why) = worker::portwatch_refusal(&ctx) {
+            error!("series not started: {why}");
+            automatic::refuse(why);
+            return EXIT_SETUP_FAILED;
+        }
         let ok = worker::run_passes(&mut ctx, rt, hotkey);
         info!("{}", hooks::cost_text(rt.qpc_freq));
         let written = ctx.written.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -262,16 +277,15 @@ impl Fixed {
         if ok { EXIT_OK } else { EXIT_INVALID_RUN }
     }
 
-    /// [`Self::context`], or `None` once the log and the player know why not.
-    fn context_or_told(&self, configure: impl Fn(&mut Config)) -> Option<Context> {
-        self.context(configure)
-            .map_err(|e| {
-                // A track's errors quote its full path.
-                let e = e.replace(&*self.paths.root.to_string_lossy(), "<path>");
-                error!("series not started: {e}");
-                ui::toast(&format!("VIrage: {e}"), 8_000);
-            })
-            .ok()
+    /// [`Self::context`], or why not once the log and the player know it.
+    fn context_or_told(&self, configure: impl Fn(&mut Config)) -> Result<Context, String> {
+        self.context(configure).map_err(|e| {
+            // A track's errors quote its full path.
+            let e = e.replace(&*self.paths.root.to_string_lossy(), "<path>");
+            error!("series not started: {e}");
+            ui::toast(&format!("VIrage: {e}"), 8_000);
+            e
+        })
     }
 
     /// Settings and route as they are now, so a change needs no restart.

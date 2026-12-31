@@ -102,6 +102,31 @@ type Res<T> = Result<T, String>;
 pub const REFERENCE_PATH: &str = "tracks/virage-reference.toml";
 pub const REFERENCE_SHA256: &str = "8bb86e64be52d571f7046cf4dd6a2768a941fc51b1c5cd8e7c871d387b84d2e4";
 
+/// The reference track and its zones (path below VIrage's folder, contents).
+/// The runner installs them, and one missing on disk is read from here.
+pub const REFERENCE_FILES: &[(&str, &str)] = &[
+    (REFERENCE_PATH, include_str!("../../../tracks/virage-reference.toml")),
+    ("tracks/zones/abismo-key-road.toml", include_str!("../../../tracks/zones/abismo-key-road.toml")),
+    ("tracks/zones/vice-city-downtown-1.toml", include_str!("../../../tracks/zones/vice-city-downtown-1.toml")),
+    ("tracks/zones/atlantic-coast.toml", include_str!("../../../tracks/zones/atlantic-coast.toml")),
+    ("tracks/zones/port-gellhorn-road.toml", include_str!("../../../tracks/zones/port-gellhorn-road.toml")),
+    ("tracks/zones/jason-house.toml", include_str!("../../../tracks/zones/jason-house.toml")),
+    ("tracks/zones/fast-drive.toml", include_str!("../../../tracks/zones/fast-drive.toml")),
+];
+
+/// The built-in copy of the file at `path`, if there is one.
+fn built_in(path: &Path) -> Option<&'static str> {
+    REFERENCE_FILES.iter().find(|(name, _)| path.ends_with(name)).map(|(_, text)| *text)
+}
+
+/// `path` in one spelling. A file that is only built in keeps the given one.
+fn located(path: &Path) -> Res<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && built_in(path).is_some() => Ok(path.to_owned()),
+        found => found.map_err(|e| format!("{}: {e}", path.display())),
+    }
+}
+
 /// Reads the track at `path` and every track it includes.
 pub fn resolve_track(path: &Path) -> Res<ResolvedTrack> {
     let passes = read_track(path, &Table::new(), &[])?;
@@ -254,21 +279,24 @@ fn include_path(parent: &Path, name: Option<&Toml>) -> Res<PathBuf> {
         return Err("Paths in a track must be relative, with forward slashes".into());
     };
     let target = parent.parent().unwrap_or(Path::new("")).join(name).with_extension("toml");
-    if !target.is_file() {
+    if !target.is_file() && (target.exists() || built_in(&target).is_none()) {
         return Err(format!("File not found: {}", target.display()));
     }
-    std::fs::canonicalize(&target).map_err(|e| format!("{}: {e}", target.display()))
+    located(&target)
 }
 
 fn parse(path: &Path) -> Res<(Vec<u8>, Table)> {
-    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = match (std::fs::read(path), built_in(path)) {
+        (Err(e), Some(text)) if e.kind() == std::io::ErrorKind::NotFound => text.as_bytes().to_vec(),
+        (read, _) => read.map_err(|e| format!("{}: {e}", path.display()))?,
+    };
     let text = std::str::from_utf8(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
     let source: Table = text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((raw, source))
 }
 
 fn read_track(path: &Path, override_: &Table, stack: &[PathBuf]) -> Res<Vec<ResolvedPass>> {
-    let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let path = located(path)?;
     if stack.contains(&path) {
         let chain: Vec<String> = stack.iter().chain([&path]).map(|p| stem(p)).collect();
         return Err(format!("Track includes itself: {}", chain.join(" -> ")));
@@ -616,6 +644,23 @@ mod tests {
                 assert_eq!(t.sha256.len(), 64);
             }
         }
+    }
+
+    #[test]
+    fn the_reference_track_is_built_in_and_a_file_on_disk_wins() {
+        let d = tmp("built-in");
+        let path = d.join(REFERENCE_PATH);
+        let t = resolve_track(&path).unwrap();
+        assert_eq!((t.sha256.as_str(), t.passes.len()), (REFERENCE_SHA256, 7));
+        assert!(resolve_track(&d.join("tracks/other.toml")).is_err());
+
+        // Only the zone the player changed comes from the disk.
+        let zone = REFERENCE_FILES[1];
+        write(&d, zone.0, &format!("{}\n# mine\n", zone.1));
+        let mine = resolve_track(&path).unwrap();
+        assert_eq!(mine.passes.len(), 7);
+        assert_ne!(mine.sha256, REFERENCE_SHA256);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

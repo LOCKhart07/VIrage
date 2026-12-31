@@ -2178,6 +2178,21 @@ fn read_settings(reader: &Result<Reader, String>, m: &impl image::Memory) -> Res
     Snapshot::decode(&raw).map_err(|e| format!("read failed: {e}"))
 }
 
+/// Why the settings in effect cannot give the series its PortWatch seal.
+/// `None` when they can, or when it asks for none.
+#[cfg(target_os = "linux")]
+pub(crate) fn portwatch_refusal(ctx: &Context) -> Option<String> {
+    let preset = ctx.config.preset;
+    if !preset.is_portwatch() {
+        return None;
+    }
+    let problems = match read_settings(&ctx.settings, &Process) {
+        Ok(s) => snapshot_problems(&s, preset),
+        Err(e) => vec![format!("settings {e}")],
+    };
+    (!problems.is_empty()).then(|| format!("{} needs other settings: {}", preset.display_name(), problems.join("; ")))
+}
+
 /// The settings of one run: read on the worker thread at the first poll in
 /// the measuring phase and at the first poll after it, so within one poll
 /// interval of the start and of the end of the measurement.

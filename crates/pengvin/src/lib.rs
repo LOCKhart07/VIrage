@@ -18,10 +18,13 @@ use pengvin_mod::regions::{MemoryRegion, RegionsApi};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 use virage::linux::memory::Access;
 use virage::linux::session::{Port, Session, stop};
-use virage::linux::{Automatic, TitleCode, automatic, automatic_results, hooks, request_automatic, request_toggle};
+use virage::linux::{
+    Automatic, TitleCode, automatic, automatic_refusal, automatic_results, hooks, request_automatic, request_toggle,
+};
 use virage::mem::Region;
 use virage::title::{COMMIT_RENDERED_FRAME, SCR_THREAD_UPDATE_ALL};
 use virage_model::config::Config;
+use virage_model::settings::Preset;
 
 /// The file `mod.toml` names.
 const LIBRARY: &str = "libvirage_pengvin.so";
@@ -189,15 +192,18 @@ impl TitleCode for HostCode {
 fn register_commands(host: Host) -> Result<(), String> {
     let run = host.register_command(
         "benchmark-run",
-        "Start in a new game without saves and fly the benchmark. Only before the title starts.",
-        "[]",
-        move |_| request_automatic(host.title_base(), &HostCode(host)).map(|()| "asked for".into()),
+        "Start in a new game without saves and fly the benchmark, or one of its presets. Only before the title starts.",
+        r#"[{"name":"preset","type":"choice","values":["portwatch-series-x","portwatch-series-s"],"required":false}]"#,
+        move |args| {
+            request_automatic(host.title_base(), &HostCode(host), preset_of(args)?).map(|()| "asked for".into())
+        },
     );
     let status = host.register_command(
         "benchmark-status",
         "How the automatic benchmark stands: off, running, or ended with its exit code.",
         "[]",
-        |_| Ok(status_text(automatic())),
+        // PengVIn shows an error to the player.
+        |_| automatic_refusal().map_or_else(|| Ok(status_text(automatic())), Err),
     );
     let results = host.register_command(
         "benchmark-results",
@@ -206,6 +212,13 @@ fn register_commands(host: Host) -> Result<(), String> {
         |_| Ok(automatic_results()),
     );
     if run && status && results { Ok(()) } else { Err("the host refused the benchmark commands".into()) }
+}
+
+/// The preset `benchmark-run` is given: the id of one in `benchmarks.toml`.
+fn preset_of(args: &[&str]) -> Result<Option<Preset>, String> {
+    let Some(id) = args.first() else { return Ok(None) };
+    let known = Preset::parse(id).filter(|preset| preset.is_portwatch());
+    known.map(Some).ok_or_else(|| format!("VIrage has no preset {id}"))
 }
 
 /// The reply of `benchmark-status`: `off`, `running` or `ended <code>`.
@@ -262,6 +275,19 @@ mod tests {
     fn the_status_is_the_text_pengvin_reads() {
         let told = [Automatic::Off, Automatic::Running, Automatic::Ended(0), Automatic::Ended(21)].map(status_text);
         assert_eq!(told, ["off", "running", "ended 0", "ended 21"]);
+    }
+
+    /// PengVIn passes an id of that file on as the command's argument.
+    #[test]
+    fn every_preset_pengvin_offers_is_known() {
+        let ids: Vec<&str> = include_str!("../benchmarks.toml")
+            .lines()
+            .filter_map(|line| line.strip_prefix("id = \"")?.strip_suffix('"'))
+            .collect();
+        let known: Vec<Option<Preset>> = ids.iter().map(|id| preset_of(&[id]).unwrap()).collect();
+        assert_eq!(known, [Some(Preset::PortWatchSeriesX), Some(Preset::PortWatchSeriesS)]);
+        assert_eq!(preset_of(&[]), Ok(None));
+        assert!(preset_of(&["1440p-high"]).is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use virage_model::config::Config;
 use virage_model::report::sha256_hex;
 use virage_model::route::SHIPPED_ROUTES;
+use virage_model::track::REFERENCE_FILES;
 
 /// Title binary name that must never share a directory with an automated mod
 /// install (the original game installation stays strictly read-only).
@@ -335,18 +336,6 @@ pub fn list_ini_backups(mods_dir: &Path) -> Vec<PathBuf> {
     backups
 }
 
-// Keep the reference bytes identical to the release, even when installing
-// from the standalone App. Never overwrite another track with the same name.
-const REFERENCE_FILES: &[(&str, &[u8])] = &[
-    ("tracks/virage-reference.toml", include_bytes!("../../../tracks/virage-reference.toml")),
-    ("tracks/zones/abismo-key-road.toml", include_bytes!("../../../tracks/zones/abismo-key-road.toml")),
-    ("tracks/zones/vice-city-downtown-1.toml", include_bytes!("../../../tracks/zones/vice-city-downtown-1.toml")),
-    ("tracks/zones/atlantic-coast.toml", include_bytes!("../../../tracks/zones/atlantic-coast.toml")),
-    ("tracks/zones/port-gellhorn-road.toml", include_bytes!("../../../tracks/zones/port-gellhorn-road.toml")),
-    ("tracks/zones/jason-house.toml", include_bytes!("../../../tracks/zones/jason-house.toml")),
-    ("tracks/zones/fast-drive.toml", include_bytes!("../../../tracks/zones/fast-drive.toml")),
-];
-
 fn check_track_dirs(mods: &Path, game: Option<&Path>) -> Result<(), String> {
     for subdir in ["tracks", "tracks/zones"] {
         let path = mods.join(subdir);
@@ -369,10 +358,13 @@ fn track_matches(path: &Path, bytes: &[u8]) -> bool {
         && std::fs::read(path).is_ok_and(|data| data == bytes)
 }
 
+// Keep the reference bytes identical to the release, even when installing
+// from the standalone App. Never overwrite another track with the same name.
 fn install_tracks(mods: &Path, game: Option<&Path>, required: bool) -> Result<(), String> {
     check_track_dirs(mods, game)?;
     std::fs::create_dir_all(mods.join("tracks/zones")).map_err(|e| e.to_string())?;
-    for &(file, bytes) in REFERENCE_FILES {
+    for &(file, text) in REFERENCE_FILES {
+        let bytes = text.as_bytes();
         let path = mods.join(file);
         if path.is_symlink() || path.try_exists().map_err(|e| e.to_string())? {
             if required && !track_matches(&path, bytes) {
@@ -617,9 +609,9 @@ pub fn uninstall_mod(
 ) -> Result<UninstallReport, String> {
     check_target_safe(mods_dir, game_dir)?;
     check_track_dirs(mods_dir, game_dir)?;
-    for &(file, bytes) in REFERENCE_FILES {
+    for &(file, text) in REFERENCE_FILES {
         let path = mods_dir.join(file);
-        if track_matches(&path, bytes) {
+        if track_matches(&path, text.as_bytes()) {
             std::fs::remove_file(path).map_err(|e| e.to_string())?;
         }
     }

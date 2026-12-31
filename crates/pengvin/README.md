@@ -28,9 +28,24 @@ the option.
 As on Windows, such a run starts in a new game: no menus, no prologue, no HUD,
 and no save is loaded or written.
 
+### PortWatch presets
+
+`--benchmark-preset portwatch-series-x` (or `-s`) flies the seven routes of the
+PortWatch reference track instead, about 25 minutes. PengVIn sets the graphics
+settings listed in [`benchmarks.toml`](benchmarks.toml) for that run only, and
+the track is built into the mod. An upscaler must be on.
+
+VIrage reads the settings in effect first. If one is wrong, it does not fly:
+the run ends at once, says which and exits with PengVIn's code 15.
+
+It needs a PengVIn version that has the option; older ones ignore the file.
+
+### Commands
+
 PengVIn does this with three commands of the mod. It calls
-`mod.virage.benchmark-run` before the game starts,
-`mod.virage.benchmark-status` until the benchmark ended and then
+`mod.virage.benchmark-run` before the game starts, with the preset's id if one
+was chosen, `mod.virage.benchmark-status` until the benchmark ended (an error
+says why it was not flown) and then
 `mod.virage.benchmark-results`, whose scores its launcher lists. In a running
 game the first is refused.
 
@@ -75,4 +90,4 @@ the reader stays off and every run records its settings as unavailable.
 cargo build --release --locked --manifest-path crates/pengvin/Cargo.toml
 ```
 
-A mod folder holds `mod.toml` and `libvirage_pengvin.so`.
+A mod folder holds `mod.toml`, `benchmarks.toml` and `libvirage_pengvin.so`.

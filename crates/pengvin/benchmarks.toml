@@ -1,0 +1,35 @@
+# The presets PengVIn offers for this benchmark: it sets what is listed here for
+# the run and passes the id to `benchmark-run`. VIrage checks what the title
+# really uses before it flies. The upscaler is the player's: PengVIn renders at
+# the full output size without one, and these presets need a lower one.
+[[preset]]
+id = "portwatch-series-x"
+name = "PortWatch Series X"
+description = "The PortWatch reference track, seven routes at 4K with Series X settings, about 25 minutes. Keeps your upscaler, which can’t be off."
+
+[preset.settings]
+title.console = "series-x"
+display.output = "3840x2160"
+display.render_scale = 0.6667
+display.upscaler_quality = "quality"
+display.frame_generation = "off"
+graphics.preset = "series_x"
+graphics.motion_blur = false
+graphics.rt_directional_shadows = "ultra"
+graphics.rt_local_shadows = "ultra"
+
+[[preset]]
+id = "portwatch-series-s"
+name = "PortWatch Series S"
+description = "The PortWatch reference track, seven routes at 1080p with Series S settings, about 25 minutes. Keeps your upscaler, which can’t be off."
+
+[preset.settings]
+title.console = "series-s"
+display.output = "1920x1080"
+display.render_scale = 0.6667
+display.upscaler_quality = "quality"
+display.frame_generation = "off"
+graphics.preset = "series_s"
+graphics.motion_blur = false
+graphics.rt_directional_shadows = "low"
+graphics.rt_local_shadows = "low"

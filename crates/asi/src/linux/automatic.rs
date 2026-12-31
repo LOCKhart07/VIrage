@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use virage_model::settings::Preset;
 
 use super::boot::{TitleCode, direct_boot};
 use crate::image::Process;
@@ -68,13 +69,37 @@ pub(super) static REQUEST: Request = Request::new();
 /// title at `base` starts: the title is changed to open a new game in the
 /// world, without a save. After an error the title is unchanged and the port
 /// must not start it for a benchmark.
-pub fn request_automatic(base: usize, code: &dyn TitleCode) -> Result<(), String> {
+///
+/// With a `preset` the series is flown as it says, whatever `VIrage.ini` and
+/// the port's settings say.
+pub fn request_automatic(base: usize, code: &dyn TitleCode, preset: Option<Preset>) -> Result<(), String> {
     let again = "this session already had its automatic benchmark";
     if REQUEST.state() != Automatic::Off {
         return Err(again.into());
     }
     direct_boot(&Process, base, code)?;
+    *PRESET.lock().unwrap_or_else(PoisonError::into_inner) = preset;
     if REQUEST.ask() { Ok(()) } else { Err(again.into()) }
+}
+
+/// What the request asked for. Set before [`Request::ask`].
+static PRESET: Mutex<Option<Preset>> = Mutex::new(None);
+
+pub(super) fn preset() -> Option<Preset> {
+    *PRESET.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+static REFUSAL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Before [`Request::end`], so that a port that saw the end finds it.
+pub(super) fn refuse(why: String) {
+    *REFUSAL.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+}
+
+/// Why the automatic series ended without a flight, when something about its
+/// setup was wrong.
+pub fn automatic_refusal() -> Option<String> {
+    REFUSAL.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// How the automatic series stands now.

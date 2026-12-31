@@ -320,7 +320,9 @@ series. Without that mode nothing is ended: every run that starts while
 either script runs gets a note. A native Linux port has no
 `exit_after_run`: a port that started the title on a save nobody plays asks
 for the same wait and skip (`linux::request_automatic`), reads the exit code
-(`linux::automatic`) and closes the title itself. The note says the run is not comparable with
+(`linux::automatic`) and closes the title itself. It can name a PortWatch
+preset; then the settings are read before the first run, and a series that
+could not be sealed is not flown (`linux::automatic_refusal`). The note says the run is not comparable with
 runs without the introduction and, in a player flight, that the
 introduction can take the player over.
 
