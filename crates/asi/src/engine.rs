@@ -815,11 +815,14 @@ impl Engine {
 
     /// Holds one post-measurement fixed pose while the worker captures a
     /// non-invasive PNG snapshot. Never appends to `self.frames` or alters the
-    /// sealed QPC measurement window. Times out after 6 s per pose so a stalled
+    /// sealed QPC measurement window. Times out after 20 s per pose so a stalled
     /// capture can never block restore.
     fn snapshot_frame(&mut self, f: &FrameInput, dt_ms: f64) -> Option<CameraWrite> {
-        const SNAPSHOT_POSE_TIMEOUT_MS: f64 = 6_000.0;
-        const SETTLE_MS: f64 = 500.0;
+        const SNAPSHOT_POSE_TIMEOUT_MS: f64 = 20_000.0;
+        // The pose can be kilometres from where the flight ended. The game
+        // does not say when its models and textures are in: half a second gave
+        // pictures of a half-loaded scene after the fast passes (#192).
+        const SETTLE_MS: f64 = 5_000.0;
         let (pose, roll_rad, fov, dof) = {
             let p = self.plan.as_ref()?;
             let Some(&t_s) = p.snapshot_times_s.get(self.snapshot_idx) else {
@@ -835,7 +838,7 @@ impl Engine {
             self.snapshot_cut_left -= 1;
         } else {
             self.snapshot_wait_ms += dt_ms;
-            // Require a continuous half-second after the camera cut and any
+            // Require a continuous settle time after the camera cut and any
             // streaming pause. A stalled stream skips the picture entirely.
             if f.sys_pause & STREAMING_BIT != 0 {
                 self.snapshot_clear_ms = 0.0;
@@ -1672,7 +1675,7 @@ seconds,x,y,z,pitch_deg,yaw_deg
                 }
                 held += 1;
                 if st.snapshot_ready {
-                    assert!(held >= 32, "pose must settle after each cut");
+                    assert!(held >= 312, "pose must settle for 5 s after each cut");
                     held = 0;
                     let idx = st.snapshot_index.unwrap();
                     captured_poses.push((idx, st.snapshot_t_s));

@@ -279,8 +279,14 @@ pub fn load_routes(root: &Path, config: &Config) -> Result<Vec<LoadedRoute>, Str
     let track = virage_model::track::resolve_track(&path)
         .map_err(|e| format!("track {shown}: {}", virage_model::privacy::redact_paths(&e)))?;
     let count = track.passes.len();
-    if config.preset.is_portwatch() && (count != 7 || track.sha256 != virage_model::track::REFERENCE_SHA256) {
-        return Err("PortWatch requires the original virage-reference track and all six zone files. Reinstall the shipped tracks.".into());
+    if let Some(want) = config.preset.portwatch_track()
+        && (count != want.passes || track.sha256 != want.sha256)
+    {
+        return Err(format!(
+            "{} requires the original {} and its zone files. Reinstall the shipped tracks.",
+            config.preset.display_name(),
+            want.path
+        ));
     }
     let mut out = Vec::with_capacity(count);
     let mut refused = Vec::new();
@@ -2715,6 +2721,13 @@ mod tests {
         c.route = PathBuf::from("tracks/atlantic-day-night.toml");
         assert!(load_routes(&repo, &c).is_err());
         assert!(reference.iter().any(|p| !p.route.camera_path.is_empty()), "recorded paths load");
+        // Each PortWatch length takes its own track, never the other's.
+        c.route = PathBuf::from(virage_model::track::PORTWATCH_SHORT.path);
+        assert!(load_routes(&repo, &c).unwrap_err().contains("virage-reference.toml"));
+        c.preset = Preset::PortWatchShortSeriesX;
+        assert_eq!(load_routes(&repo, &c).unwrap().len(), 1);
+        c.route = PathBuf::from(virage_model::track::REFERENCE_PATH);
+        assert!(load_routes(&repo, &c).unwrap_err().contains("portwatch-short.toml"));
     }
 
     fn context(root: &Path, config: Config) -> Context {
@@ -2850,7 +2863,7 @@ mod tests {
         } else {
             temp_dir("portwatch")
         };
-        for preset in [Preset::PortWatchSeriesX, Preset::PortWatchSeriesS] {
+        for preset in Preset::ALL.into_iter().filter(|p| p.is_portwatch()) {
             let mut ctx = context(&root, Config::default());
             let mut warnings = Vec::new();
             ctx.config.apply_env(|key| match key {
@@ -2865,7 +2878,7 @@ mod tests {
             block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET + 4].copy_from_slice(&profile.to_le_bytes());
             put(&mut block, "video.resolutionFullscreen", &[output[0].to_le_bytes(), output[1].to_le_bytes()].concat());
             put(&mut block, "advanced.scalingMode", &0u32.to_le_bytes());
-            let rt = if preset == Preset::PortWatchSeriesX { 3u32 } else { 0 };
+            let rt = 0u32; // Low
             put(&mut block, "advanced.rtDirectionalShadows", &rt.to_le_bytes());
             put(&mut block, "advanced.rtLocalShadows", &rt.to_le_bytes());
             let snap = Snapshot::decode(&Raw {
@@ -2873,7 +2886,7 @@ mod tests {
                 restart_pending: false, scaling_applied: 0,
             }).unwrap();
             let routes = load_routes(&repo, &ctx.config).unwrap();
-            assert_eq!(routes.len(), 7);
+            assert_eq!(routes.len(), preset.portwatch_track().unwrap().passes);
             for (index, route) in routes.into_iter().enumerate() {
                 let name = format!("pass_{:02}_{}", index + 1, route.route.name);
                 let dir = root.join(preset.key()).join(&name);
@@ -3228,6 +3241,7 @@ mod tests {
         assert_eq!(hair(rec.end.as_ref().unwrap()), Some(Value::String("Ultra".into())));
         let facts = RunFacts {
             preset: Preset::High1440,
+            rt_shadows: None,
             is_warmup_run: false,
             valid: true,
             invalid_reason: None,

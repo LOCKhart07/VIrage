@@ -1612,7 +1612,7 @@ impl CompanionApp {
                                     ui,
                                     p,
                                     "Settings preset",
-                                    "VIrage never changes your in-game graphics settings. PortWatch also selects the reference track, prewarm and run count.",
+                                    "VIrage never changes your in-game graphics settings. PortWatch also selects its track, prewarm and run count.",
                                 );
                             });
                             egui::ComboBox::from_id_salt("preset_select")
@@ -3810,8 +3810,8 @@ fn screenshot_notice(ui: &mut Ui, p: &Palette, message: &str) {
 
 fn portwatch_checklist(ui: &mut Ui, preset: Preset, p: &Palette) {
     let setup = match preset {
-        Preset::PortWatchSeriesX => "Series X · 2560×1440 render → 3840×2160 output",
-        Preset::PortWatchSeriesS => "Series S · 1280×720 render → 1920×1080 output",
+        Preset::PortWatchSeriesX | Preset::PortWatchShortSeriesX => "Series X · 2560×1440 render → 3840×2160 output",
+        Preset::PortWatchSeriesS | Preset::PortWatchShortSeriesS => "Series S · 1280×720 render → 1920×1080 output",
         _ => return,
     };
     ui.add_space(6.0);
@@ -3822,7 +3822,11 @@ fn portwatch_checklist(ui: &mut Ui, preset: Preset, p: &Palette) {
         }
         ui.label("Any upscaler · motion blur off · frame generation off. VIrage checks the actual resolutions.");
         ui.label("Turn on the port's FPS overlay. PNGs use the actual game window size.");
-        ui.label("Reference track · 7 passes · 1 prewarm + 1 measured run each. About 25 min, depending on the system. Update the mod and tracks first.");
+        ui.label(if preset.is_portwatch_short() {
+            "Downtown pass only · 1 prewarm + 1 measured run. About 4 min, depending on the system. Update the mod and tracks first."
+        } else {
+            "Reference track · 7 passes · 1 prewarm + 1 measured run each. About 25 min, depending on the system. Update the mod and tracks first."
+        });
     });
 }
 

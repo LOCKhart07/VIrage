@@ -1468,7 +1468,9 @@
                 "1080p-standard",
                 "1440p-high",
                 "portwatch-series-x",
-                "portwatch-series-s"
+                "portwatch-series-s",
+                "portwatch-short-series-x",
+                "portwatch-short-series-s"
               ]
             },
             "rated": {
