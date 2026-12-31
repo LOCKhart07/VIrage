@@ -339,6 +339,7 @@ pub fn list_ini_backups(mods_dir: &Path) -> Vec<PathBuf> {
 // from the standalone App. Never overwrite another track with the same name.
 const REFERENCE_FILES: &[(&str, &[u8])] = &[
     ("tracks/virage-reference.toml", include_bytes!("../../../tracks/virage-reference.toml")),
+    ("tracks/portwatch-short.toml", include_bytes!("../../../tracks/portwatch-short.toml")),
     ("tracks/zones/abismo-key-road.toml", include_bytes!("../../../tracks/zones/abismo-key-road.toml")),
     ("tracks/zones/vice-city-downtown-1.toml", include_bytes!("../../../tracks/zones/vice-city-downtown-1.toml")),
     ("tracks/zones/atlantic-coast.toml", include_bytes!("../../../tracks/zones/atlantic-coast.toml")),
@@ -376,7 +377,7 @@ fn install_tracks(mods: &Path, game: Option<&Path>, required: bool) -> Result<()
         let path = mods.join(file);
         if path.is_symlink() || path.try_exists().map_err(|e| e.to_string())? {
             if required && !track_matches(&path, bytes) {
-                return Err(format!("Custom track at {file}. Move it aside before installing the reference track."));
+                return Err(format!("Custom track at {file}. Move it aside before installing the PortWatch tracks."));
             }
         } else {
             write_atomic_file(&path, bytes)?;
@@ -839,6 +840,9 @@ mod tests {
         let track = virage_model::track::resolve_track(&reference).unwrap();
         assert_eq!(track.sha256, virage_model::track::REFERENCE_SHA256);
         assert_eq!(track.passes.len(), 7);
+        let short = virage_model::track::PORTWATCH_SHORT;
+        let short_path = mods_dir.join(short.path);
+        assert_eq!(virage_model::track::resolve_track(&short_path).unwrap().sha256, short.sha256);
         std::fs::write(&reference, b"user edited track").unwrap();
         install_tracks(&mods_dir, Some(&game_dir), false).unwrap();
         assert!(install_tracks(&mods_dir, Some(&game_dir), true).is_err());
@@ -894,7 +898,7 @@ mod tests {
         let un = uninstall_mod(&mods_dir, Some(&game_dir), true).unwrap();
         assert!(un.removed_asi);
         assert_eq!(un.removed_routes, SHIPPED_ROUTES.len());
-        assert!(!reference.exists());
+        assert!(!reference.exists() && !short_path.exists());
         assert_eq!(un.restored_backup.as_ref(), Some(&bak));
         assert_eq!(
             std::fs::read_to_string(mods_dir.join("VIrage.ini")).unwrap(),

@@ -641,22 +641,62 @@ pub enum Preset {
     High1440,
     PortWatchSeriesX,
     PortWatchSeriesS,
+    /// The picture rules of the full PortWatch presets, downtown pass only.
+    PortWatchShortSeriesX,
+    PortWatchShortSeriesS,
 }
 
 impl Preset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Custom, Self::Standard1080, Self::High1440, Self::PortWatchSeriesX, Self::PortWatchSeriesS,
+        Self::PortWatchShortSeriesX, Self::PortWatchShortSeriesS,
     ];
 
     pub fn is_portwatch(self) -> bool {
-        matches!(self, Self::PortWatchSeriesX | Self::PortWatchSeriesS)
+        self.portwatch_track().is_some()
+    }
+
+    /// The one shipped track this preset flies (`None`: any route).
+    pub fn portwatch_track(self) -> Option<crate::track::PortWatchTrack> {
+        match self {
+            Self::PortWatchSeriesX | Self::PortWatchSeriesS => Some(crate::track::PORTWATCH_FULL),
+            Self::PortWatchShortSeriesX | Self::PortWatchShortSeriesS => Some(crate::track::PORTWATCH_SHORT),
+            Self::Custom | Self::Standard1080 | Self::High1440 => None,
+        }
+    }
+
+    pub fn is_portwatch_short(self) -> bool {
+        matches!(self, Self::PortWatchShortSeriesX | Self::PortWatchShortSeriesS)
+    }
+
+    /// The PortWatch preset with the same picture rules and the other
+    /// length; every other preset stays as it is.
+    pub fn with_portwatch_length(self, short: bool) -> Self {
+        match (self, short) {
+            (Self::PortWatchSeriesX | Self::PortWatchShortSeriesX, false) => Self::PortWatchSeriesX,
+            (Self::PortWatchSeriesX | Self::PortWatchShortSeriesX, true) => Self::PortWatchShortSeriesX,
+            (Self::PortWatchSeriesS | Self::PortWatchShortSeriesS, false) => Self::PortWatchSeriesS,
+            (Self::PortWatchSeriesS | Self::PortWatchShortSeriesS, true) => Self::PortWatchShortSeriesS,
+            (other, _) => other,
+        }
+    }
+
+    /// [`Self::rt_shadow_quality`] as VIrage `version` applied it: up to
+    /// 1.1.1, Series X asked for Ultra. A recording is checked against the rule
+    /// it was made with, so an old one still verifies.
+    pub fn rt_shadow_quality_in(self, version: &str) -> Option<&'static str> {
+        let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+        let old = match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c) < (1, 1, 2),
+            _ => false,
+        };
+        if old && self == Self::PortWatchSeriesX { Some("Ultra") } else { self.rt_shadow_quality() }
     }
 
     /// Both ray-traced shadow quality fields must match this level.
     pub fn rt_shadow_quality(self) -> Option<&'static str> {
         match self {
-            Self::PortWatchSeriesX => Some("Ultra"),
-            Self::PortWatchSeriesS => Some("Low"),
+            Self::PortWatchSeriesX | Self::PortWatchSeriesS | Self::PortWatchShortSeriesX | Self::PortWatchShortSeriesS => Some("Low"),
             _ => None,
         }
     }
@@ -665,6 +705,8 @@ impl Preset {
         match self {
             Self::PortWatchSeriesX => "PortWatch Series X",
             Self::PortWatchSeriesS => "PortWatch Series S",
+            Self::PortWatchShortSeriesX => "PortWatch Short Series X",
+            Self::PortWatchShortSeriesS => "PortWatch Short Series S",
             other => other.key(),
         }
     }
@@ -676,6 +718,8 @@ impl Preset {
             Self::High1440 => "1440p-high",
             Self::PortWatchSeriesX => "portwatch-series-x",
             Self::PortWatchSeriesS => "portwatch-series-s",
+            Self::PortWatchShortSeriesX => "portwatch-short-series-x",
+            Self::PortWatchShortSeriesS => "portwatch-short-series-s",
         }
     }
 
@@ -690,8 +734,8 @@ impl Preset {
             Self::Custom => None,
             Self::Standard1080 => Some(([1920, 1080], SERIES_S_PROFILE, None)),
             Self::High1440 => Some(([2560, 1440], SERIES_X_PROFILE, None)),
-            Self::PortWatchSeriesX => Some(([3840, 2160], SERIES_X_PROFILE, Some([2560, 1440]))),
-            Self::PortWatchSeriesS => Some(([1920, 1080], SERIES_S_PROFILE, Some([1280, 720]))),
+            Self::PortWatchSeriesX | Self::PortWatchShortSeriesX => Some(([3840, 2160], SERIES_X_PROFILE, Some([2560, 1440]))),
+            Self::PortWatchSeriesS | Self::PortWatchShortSeriesS => Some(([1920, 1080], SERIES_S_PROFILE, Some([1280, 720]))),
         }
     }
 }
@@ -792,6 +836,8 @@ fn unavailable(why: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunFacts {
     pub preset: Preset,
+    /// The RT shadow level the preset asked for when the run was made.
+    pub rt_shadows: Option<&'static str>,
     pub is_warmup_run: bool,
     pub valid: bool,
     pub invalid_reason: Option<String>,
@@ -806,8 +852,10 @@ impl RunFacts {
             .and_then(Value::as_str)
             .and_then(Preset::parse)
             .ok_or("config.preset missing or unknown")?;
+        let version = doc.pointer("/mod/version").and_then(Value::as_str).unwrap_or("");
         Ok(Self {
             preset,
+            rt_shadows: preset.rt_shadow_quality_in(version),
             is_warmup_run: doc.get("is_warmup_run") == Some(&Value::Bool(true)),
             valid: doc.get("valid") == Some(&Value::Bool(true)),
             invalid_reason: doc.get("invalid_reason").and_then(Value::as_str).map(str::to_owned),
@@ -824,6 +872,10 @@ impl RunFacts {
 /// size, RT shadows, applied scaling mode, no change waiting. Empty for `custom`. Part
 /// of [`compliance`]; the `.asi` logs it before every run.
 pub fn snapshot_problems(s: &Snapshot, preset: Preset) -> Vec<String> {
+    problems_with(s, preset, preset.rt_shadow_quality())
+}
+
+fn problems_with(s: &Snapshot, preset: Preset, rt_shadows: Option<&str>) -> Vec<String> {
     let Some((out_target, profile_target, render_target)) = preset.target() else {
         return Vec::new();
     };
@@ -855,7 +907,7 @@ pub fn snapshot_problems(s: &Snapshot, preset: Preset) -> Vec<String> {
     if let Some(required) = render_target && s.render != required {
         r.push(format!("render {}x{}, expected {}x{}", s.render[0], s.render[1], required[0], required[1]));
     }
-    if let Some(required) = preset.rt_shadow_quality() {
+    if let Some(required) = rt_shadows {
         for (key, label) in [
             ("advanced.rtDirectionalShadows", "directional"),
             ("advanced.rtLocalShadows", "local"),
@@ -915,7 +967,7 @@ pub fn compliance(rec: &SettingsRecord, facts: &RunFacts) -> Vec<String> {
             return r;
         }
     };
-    r.extend(snapshot_problems(s, facts.preset));
+    r.extend(problems_with(s, facts.preset, facts.rt_shadows));
     match &rec.end {
         Err(e) => r.push(format!("settings at the end of the measurement not read ({e})")),
         Ok(end) => {
@@ -1216,6 +1268,7 @@ pub(crate) mod tests {
     pub(crate) fn facts(preset: Preset) -> RunFacts {
         RunFacts {
             preset,
+            rt_shadows: preset.rt_shadow_quality(),
             is_warmup_run: false,
             valid: true,
             invalid_reason: None,
@@ -1224,10 +1277,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn portwatch_length_changes_the_track_and_never_the_picture_rules() {
+        for (full, short) in [
+            (Preset::PortWatchSeriesX, Preset::PortWatchShortSeriesX),
+            (Preset::PortWatchSeriesS, Preset::PortWatchShortSeriesS),
+        ] {
+            for p in [full, short] {
+                assert_eq!((p.with_portwatch_length(false), p.with_portwatch_length(true)), (full, short));
+            }
+            assert_eq!((full.target(), full.rt_shadow_quality()), (short.target(), short.rt_shadow_quality()));
+            assert_eq!(full.portwatch_track(), Some(crate::track::PORTWATCH_FULL));
+            assert_eq!(short.portwatch_track(), Some(crate::track::PORTWATCH_SHORT));
+            assert!(!full.is_portwatch_short() && short.is_portwatch_short());
+        }
+        assert_eq!(Preset::parse("portwatch-short-series-x"), Some(Preset::PortWatchShortSeriesX));
+        assert_eq!(Preset::parse("portwatch-short-series-s"), Some(Preset::PortWatchShortSeriesS));
+        assert_eq!(Preset::High1440.with_portwatch_length(true), Preset::High1440);
+        assert!(!Preset::High1440.is_portwatch());
+    }
+
+    #[test]
+    fn an_older_series_x_recording_keeps_the_rt_rule_it_was_made_with() {
+        let preset = Preset::PortWatchSeriesX;
+        for (version, level) in [("1.0.1", "Ultra"), ("1.1.1", "Ultra"), ("1.1.2", "Low"), ("1.2.0", "Low"), ("", "Low"), ("x", "Low")] {
+            assert_eq!(preset.rt_shadow_quality_in(version), Some(level), "{version}");
+        }
+        assert_eq!(Preset::PortWatchSeriesS.rt_shadow_quality_in("1.1.1"), Some("Low"));
+        assert_eq!(Preset::High1440.rt_shadow_quality_in("1.1.1"), None);
+
+        let (output, profile, render) = preset.target().unwrap();
+        let mut raw = sample_raw();
+        raw.output = output;
+        raw.render = render.unwrap();
+        raw.block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET + 4].copy_from_slice(&profile.to_le_bytes());
+        put(&mut raw.block, "video.resolutionFullscreen", &[output[0].to_le_bytes(), output[1].to_le_bytes()].concat());
+        for (level, version, ok) in [(3u32, "1.1.1", true), (0, "1.1.1", false), (3, "1.1.2", false), (0, "1.1.2", true)] {
+            put(&mut raw.block, "advanced.rtDirectionalShadows", &level.to_le_bytes());
+            put(&mut raw.block, "advanced.rtLocalShadows", &level.to_le_bytes());
+            let s = Snapshot::decode(&raw).unwrap();
+            let problems = problems_with(&s, preset, preset.rt_shadow_quality_in(version));
+            assert_eq!(problems.is_empty(), ok, "{version} at {level}: {problems:?}");
+        }
+    }
+
+    #[test]
     fn portwatch_checks_each_rt_shadow_and_rejects_unknown_levels() {
         for (preset, level, required) in [
-            (Preset::PortWatchSeriesX, 3u32, "Ultra"),
+            (Preset::PortWatchSeriesX, 0u32, "Low"),
             (Preset::PortWatchSeriesS, 0u32, "Low"),
+            (Preset::PortWatchShortSeriesX, 0u32, "Low"),
+            (Preset::PortWatchShortSeriesS, 0u32, "Low"),
         ] {
             let mut raw = sample_raw();
             let (output, profile, render) = preset.target().unwrap();
@@ -1240,7 +1339,7 @@ pub(crate) mod tests {
             let good = Snapshot::decode(&raw).unwrap();
             assert!(snapshot_problems(&good, preset).is_empty());
             for (key, label) in [("advanced.rtDirectionalShadows", "directional"), ("advanced.rtLocalShadows", "local")] {
-                for (other, text) in [(2u32, "High"), (99, "99")] {
+                for (other, text) in [(2u32, "High"), (3, "Ultra"), (99, "99")] {
                     put(&mut raw.block, key, &other.to_le_bytes());
                     let bad = Snapshot::decode(&raw).unwrap();
                     let expected = format!("RT {label} shadows {text}, expected {required}");
@@ -1268,13 +1367,15 @@ pub(crate) mod tests {
         for (preset, out, render, profile) in [
             (Preset::PortWatchSeriesX, [3840u32, 2160u32], [2560, 1440], SERIES_X_PROFILE),
             (Preset::PortWatchSeriesS, [1920, 1080], [1280, 720], SERIES_S_PROFILE),
+            (Preset::PortWatchShortSeriesX, [3840, 2160], [2560, 1440], SERIES_X_PROFILE),
+            (Preset::PortWatchShortSeriesS, [1920, 1080], [1280, 720], SERIES_S_PROFILE),
         ] {
             let mut raw = sample_raw();
             raw.block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET+4].copy_from_slice(&profile.to_le_bytes());
             raw.output = out;
             raw.render = render;
             put(&mut raw.block, "video.resolutionFullscreen", &[out[0].to_le_bytes(), out[1].to_le_bytes()].concat());
-            let rt = if preset == Preset::PortWatchSeriesX { 3u32 } else { 0 };
+            let rt = 0u32; // Low
             put(&mut raw.block, "advanced.rtDirectionalShadows", &rt.to_le_bytes());
             put(&mut raw.block, "advanced.rtLocalShadows", &rt.to_le_bytes());
             let scaled = Snapshot::decode(&raw).unwrap();

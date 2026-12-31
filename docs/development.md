@@ -42,6 +42,8 @@ error. They do not replace a reference run in the game.
 `test_reference_is_unchanged` pins the `track.sha256` of `virage-reference`.
 If you change that track or one of its zones on purpose, update the value in
 `tests/test_tracks.py`: results from before the change are no longer comparable.
+The PortWatch presets check the same hashes (`PORTWATCH_FULL` and
+`PORTWATCH_SHORT` in `crates/model/src/track.rs`).
 
 [CI](../.github/workflows/ci.yml) runs these checks on every pull request and
 on `main`. It also builds the
