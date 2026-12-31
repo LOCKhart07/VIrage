@@ -3241,6 +3241,7 @@ mod tests {
         assert_eq!(hair(rec.end.as_ref().unwrap()), Some(Value::String("Ultra".into())));
         let facts = RunFacts {
             preset: Preset::High1440,
+            rt_shadows: None,
             is_warmup_run: false,
             valid: true,
             invalid_reason: None,

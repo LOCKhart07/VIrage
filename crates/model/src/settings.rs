@@ -681,6 +681,18 @@ impl Preset {
         }
     }
 
+    /// [`Self::rt_shadow_quality`] as VIrage `version` applied it: up to
+    /// 1.1.1, Series X asked for Ultra. A recording is checked against the rule
+    /// it was made with, so an old one still verifies.
+    pub fn rt_shadow_quality_in(self, version: &str) -> Option<&'static str> {
+        let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+        let old = match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c) < (1, 1, 2),
+            _ => false,
+        };
+        if old && self == Self::PortWatchSeriesX { Some("Ultra") } else { self.rt_shadow_quality() }
+    }
+
     /// Both ray-traced shadow quality fields must match this level.
     pub fn rt_shadow_quality(self) -> Option<&'static str> {
         match self {
@@ -824,6 +836,8 @@ fn unavailable(why: &str) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunFacts {
     pub preset: Preset,
+    /// The RT shadow level the preset asked for when the run was made.
+    pub rt_shadows: Option<&'static str>,
     pub is_warmup_run: bool,
     pub valid: bool,
     pub invalid_reason: Option<String>,
@@ -838,8 +852,10 @@ impl RunFacts {
             .and_then(Value::as_str)
             .and_then(Preset::parse)
             .ok_or("config.preset missing or unknown")?;
+        let version = doc.pointer("/mod/version").and_then(Value::as_str).unwrap_or("");
         Ok(Self {
             preset,
+            rt_shadows: preset.rt_shadow_quality_in(version),
             is_warmup_run: doc.get("is_warmup_run") == Some(&Value::Bool(true)),
             valid: doc.get("valid") == Some(&Value::Bool(true)),
             invalid_reason: doc.get("invalid_reason").and_then(Value::as_str).map(str::to_owned),
@@ -856,6 +872,10 @@ impl RunFacts {
 /// size, RT shadows, applied scaling mode, no change waiting. Empty for `custom`. Part
 /// of [`compliance`]; the `.asi` logs it before every run.
 pub fn snapshot_problems(s: &Snapshot, preset: Preset) -> Vec<String> {
+    problems_with(s, preset, preset.rt_shadow_quality())
+}
+
+fn problems_with(s: &Snapshot, preset: Preset, rt_shadows: Option<&str>) -> Vec<String> {
     let Some((out_target, profile_target, render_target)) = preset.target() else {
         return Vec::new();
     };
@@ -887,7 +907,7 @@ pub fn snapshot_problems(s: &Snapshot, preset: Preset) -> Vec<String> {
     if let Some(required) = render_target && s.render != required {
         r.push(format!("render {}x{}, expected {}x{}", s.render[0], s.render[1], required[0], required[1]));
     }
-    if let Some(required) = preset.rt_shadow_quality() {
+    if let Some(required) = rt_shadows {
         for (key, label) in [
             ("advanced.rtDirectionalShadows", "directional"),
             ("advanced.rtLocalShadows", "local"),
@@ -947,7 +967,7 @@ pub fn compliance(rec: &SettingsRecord, facts: &RunFacts) -> Vec<String> {
             return r;
         }
     };
-    r.extend(snapshot_problems(s, facts.preset));
+    r.extend(problems_with(s, facts.preset, facts.rt_shadows));
     match &rec.end {
         Err(e) => r.push(format!("settings at the end of the measurement not read ({e})")),
         Ok(end) => {
@@ -1248,6 +1268,7 @@ pub(crate) mod tests {
     pub(crate) fn facts(preset: Preset) -> RunFacts {
         RunFacts {
             preset,
+            rt_shadows: preset.rt_shadow_quality(),
             is_warmup_run: false,
             valid: true,
             invalid_reason: None,
@@ -1273,6 +1294,30 @@ pub(crate) mod tests {
         assert_eq!(Preset::parse("portwatch-short-series-s"), Some(Preset::PortWatchShortSeriesS));
         assert_eq!(Preset::High1440.with_portwatch_length(true), Preset::High1440);
         assert!(!Preset::High1440.is_portwatch());
+    }
+
+    #[test]
+    fn an_older_series_x_recording_keeps_the_rt_rule_it_was_made_with() {
+        let preset = Preset::PortWatchSeriesX;
+        for (version, level) in [("1.0.1", "Ultra"), ("1.1.1", "Ultra"), ("1.1.2", "Low"), ("1.2.0", "Low"), ("", "Low"), ("x", "Low")] {
+            assert_eq!(preset.rt_shadow_quality_in(version), Some(level), "{version}");
+        }
+        assert_eq!(Preset::PortWatchSeriesS.rt_shadow_quality_in("1.1.1"), Some("Low"));
+        assert_eq!(Preset::High1440.rt_shadow_quality_in("1.1.1"), None);
+
+        let (output, profile, render) = preset.target().unwrap();
+        let mut raw = sample_raw();
+        raw.output = output;
+        raw.render = render.unwrap();
+        raw.block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET + 4].copy_from_slice(&profile.to_le_bytes());
+        put(&mut raw.block, "video.resolutionFullscreen", &[output[0].to_le_bytes(), output[1].to_le_bytes()].concat());
+        for (level, version, ok) in [(3u32, "1.1.1", true), (0, "1.1.1", false), (3, "1.1.2", false), (0, "1.1.2", true)] {
+            put(&mut raw.block, "advanced.rtDirectionalShadows", &level.to_le_bytes());
+            put(&mut raw.block, "advanced.rtLocalShadows", &level.to_le_bytes());
+            let s = Snapshot::decode(&raw).unwrap();
+            let problems = problems_with(&s, preset, preset.rt_shadow_quality_in(version));
+            assert_eq!(problems.is_empty(), ok, "{version} at {level}: {problems:?}");
+        }
     }
 
     #[test]

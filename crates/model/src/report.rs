@@ -1037,6 +1037,7 @@ impl RunReport {
     pub fn facts(&self, config: &Config) -> RunFacts {
         RunFacts {
             preset: config.preset,
+            rt_shadows: config.preset.rt_shadow_quality(),
             is_warmup_run: self.is_warmup_run,
             valid: self.valid,
             invalid_reason: self.invalid_reason.clone(),
