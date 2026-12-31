@@ -58,7 +58,7 @@ starts a run on every launch):
 | `BENCHMARK_METRICS_DIR` | Optional | Your own collector folder (see [Collector contract](collectors.md)); default `<series>/metrics` |
 | `BENCHMARK_PORT_MANIFEST` | Optional | Your `port.json` (see [Port settings](port-settings.md)) |
 
-See [PortWatch](portwatch.md) for the two reference presets and the rules for partial results after exit code 21.
+See [PortWatch](portwatch.md) for its presets, full and short, and the rules for partial results after exit code 21.
 
 Other overrides exist (`VIRAGE_LABEL`, `VIRAGE_PRESET`, `VIRAGE_OVERLAY`, …):
 see `crates/model/src/config.rs`. The older `BENCHFLIGHT_*` names are still
@@ -78,6 +78,7 @@ The trace only observes. Incomplete scans or dropped log lines leave gaps. An em
 | --- | --- | --- |
 | Quick | `routes/city_60s.flight` | About 1 min 30 s with loading |
 | Reference | `tracks/virage-reference.toml` | About 25 min: six zones, day to night, including a fast drive at 150 and 220 km/h |
+| PortWatch short | `tracks/portwatch-short.toml` | About 4 min with a prewarm: only the downtown zone of the reference |
 
 The reference includes other tracks (`tracks/zones/…`): copy the whole `tracks`
 folder, not only the top file. Some ports cannot yet keep up at 220 km/h (the

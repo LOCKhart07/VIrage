@@ -98,7 +98,25 @@ pub struct ResolvedTrack {
 
 type Res<T> = Result<T, String>;
 
-/// PortWatch accepts only the shipped seven passes, including all zone files.
+/// A shipped track a PortWatch preset flies, with its zone files unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortWatchTrack {
+    /// Relative to the DLL's folder.
+    pub path: &'static str,
+    /// Of the track and every zone it includes.
+    pub sha256: &'static str,
+    pub passes: usize,
+}
+
+/// The full reference: seven passes.
+pub const PORTWATCH_FULL: PortWatchTrack = PortWatchTrack { path: REFERENCE_PATH, sha256: REFERENCE_SHA256, passes: 7 };
+/// Only the reference's downtown pass.
+pub const PORTWATCH_SHORT: PortWatchTrack = PortWatchTrack {
+    path: "tracks/portwatch-short.toml",
+    sha256: "84679da35b802602abe735b88a9d6f6fb89811965b9e6c9e3be9c765e7b19584",
+    passes: 1,
+};
+
 pub const REFERENCE_PATH: &str = "tracks/virage-reference.toml";
 pub const REFERENCE_SHA256: &str = "8bb86e64be52d571f7046cf4dd6a2768a941fc51b1c5cd8e7c871d387b84d2e4";
 
@@ -625,6 +643,23 @@ mod tests {
         assert_eq!(parts.len(), 6);
         assert!(t.passes.iter().all(|p| p.camera_nudge_s == Some(25.0) && p.flight_motion == "camera"));
         assert!(t.passes.iter().all(|p| p.track == "virage-reference" && p.track_sha256 == t.sha256));
+    }
+
+    #[test]
+    fn portwatch_short_is_the_downtown_pass_of_the_reference() {
+        let load = |t: PortWatchTrack| {
+            let r = resolve_track(&repo_tracks().join("..").join(t.path)).unwrap();
+            assert_eq!((r.sha256.as_str(), r.passes.len()), (t.sha256, t.passes), "{}", t.path);
+            r
+        };
+        let mut short = load(PORTWATCH_SHORT).passes.remove(0);
+        let full = load(PORTWATCH_FULL).passes.into_iter().find(|p| p.part == "vice-city-downtown-1").unwrap();
+        assert_eq!(short.seconds, 60);
+        // The same flight in every respect but the track it belongs to.
+        assert_ne!(short.track_sha256, full.track_sha256);
+        short.track.clone_from(&full.track);
+        short.track_sha256.clone_from(&full.track_sha256);
+        assert_eq!(short, full);
     }
 
     #[test]

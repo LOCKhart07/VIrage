@@ -641,21 +641,50 @@ pub enum Preset {
     High1440,
     PortWatchSeriesX,
     PortWatchSeriesS,
+    /// The picture rules of the full PortWatch presets, downtown pass only.
+    PortWatchShortSeriesX,
+    PortWatchShortSeriesS,
 }
 
 impl Preset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Custom, Self::Standard1080, Self::High1440, Self::PortWatchSeriesX, Self::PortWatchSeriesS,
+        Self::PortWatchShortSeriesX, Self::PortWatchShortSeriesS,
     ];
 
     pub fn is_portwatch(self) -> bool {
-        matches!(self, Self::PortWatchSeriesX | Self::PortWatchSeriesS)
+        self.portwatch_track().is_some()
+    }
+
+    /// The one shipped track this preset flies (`None`: any route).
+    pub fn portwatch_track(self) -> Option<crate::track::PortWatchTrack> {
+        match self {
+            Self::PortWatchSeriesX | Self::PortWatchSeriesS => Some(crate::track::PORTWATCH_FULL),
+            Self::PortWatchShortSeriesX | Self::PortWatchShortSeriesS => Some(crate::track::PORTWATCH_SHORT),
+            Self::Custom | Self::Standard1080 | Self::High1440 => None,
+        }
+    }
+
+    pub fn is_portwatch_short(self) -> bool {
+        matches!(self, Self::PortWatchShortSeriesX | Self::PortWatchShortSeriesS)
+    }
+
+    /// The PortWatch preset with the same picture rules and the other
+    /// length; every other preset stays as it is.
+    pub fn with_portwatch_length(self, short: bool) -> Self {
+        match (self, short) {
+            (Self::PortWatchSeriesX | Self::PortWatchShortSeriesX, false) => Self::PortWatchSeriesX,
+            (Self::PortWatchSeriesX | Self::PortWatchShortSeriesX, true) => Self::PortWatchShortSeriesX,
+            (Self::PortWatchSeriesS | Self::PortWatchShortSeriesS, false) => Self::PortWatchSeriesS,
+            (Self::PortWatchSeriesS | Self::PortWatchShortSeriesS, true) => Self::PortWatchShortSeriesS,
+            (other, _) => other,
+        }
     }
 
     /// Both ray-traced shadow quality fields must match this level.
     pub fn rt_shadow_quality(self) -> Option<&'static str> {
         match self {
-            Self::PortWatchSeriesX | Self::PortWatchSeriesS => Some("Low"),
+            Self::PortWatchSeriesX | Self::PortWatchSeriesS | Self::PortWatchShortSeriesX | Self::PortWatchShortSeriesS => Some("Low"),
             _ => None,
         }
     }
@@ -664,6 +693,8 @@ impl Preset {
         match self {
             Self::PortWatchSeriesX => "PortWatch Series X",
             Self::PortWatchSeriesS => "PortWatch Series S",
+            Self::PortWatchShortSeriesX => "PortWatch Short Series X",
+            Self::PortWatchShortSeriesS => "PortWatch Short Series S",
             other => other.key(),
         }
     }
@@ -675,6 +706,8 @@ impl Preset {
             Self::High1440 => "1440p-high",
             Self::PortWatchSeriesX => "portwatch-series-x",
             Self::PortWatchSeriesS => "portwatch-series-s",
+            Self::PortWatchShortSeriesX => "portwatch-short-series-x",
+            Self::PortWatchShortSeriesS => "portwatch-short-series-s",
         }
     }
 
@@ -689,8 +722,8 @@ impl Preset {
             Self::Custom => None,
             Self::Standard1080 => Some(([1920, 1080], SERIES_S_PROFILE, None)),
             Self::High1440 => Some(([2560, 1440], SERIES_X_PROFILE, None)),
-            Self::PortWatchSeriesX => Some(([3840, 2160], SERIES_X_PROFILE, Some([2560, 1440]))),
-            Self::PortWatchSeriesS => Some(([1920, 1080], SERIES_S_PROFILE, Some([1280, 720]))),
+            Self::PortWatchSeriesX | Self::PortWatchShortSeriesX => Some(([3840, 2160], SERIES_X_PROFILE, Some([2560, 1440]))),
+            Self::PortWatchSeriesS | Self::PortWatchShortSeriesS => Some(([1920, 1080], SERIES_S_PROFILE, Some([1280, 720]))),
         }
     }
 }
@@ -1223,10 +1256,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn portwatch_length_changes_the_track_and_never_the_picture_rules() {
+        for (full, short) in [
+            (Preset::PortWatchSeriesX, Preset::PortWatchShortSeriesX),
+            (Preset::PortWatchSeriesS, Preset::PortWatchShortSeriesS),
+        ] {
+            for p in [full, short] {
+                assert_eq!((p.with_portwatch_length(false), p.with_portwatch_length(true)), (full, short));
+            }
+            assert_eq!((full.target(), full.rt_shadow_quality()), (short.target(), short.rt_shadow_quality()));
+            assert_eq!(full.portwatch_track(), Some(crate::track::PORTWATCH_FULL));
+            assert_eq!(short.portwatch_track(), Some(crate::track::PORTWATCH_SHORT));
+            assert!(!full.is_portwatch_short() && short.is_portwatch_short());
+        }
+        assert_eq!(Preset::parse("portwatch-short-series-x"), Some(Preset::PortWatchShortSeriesX));
+        assert_eq!(Preset::parse("portwatch-short-series-s"), Some(Preset::PortWatchShortSeriesS));
+        assert_eq!(Preset::High1440.with_portwatch_length(true), Preset::High1440);
+        assert!(!Preset::High1440.is_portwatch());
+    }
+
+    #[test]
     fn portwatch_checks_each_rt_shadow_and_rejects_unknown_levels() {
         for (preset, level, required) in [
             (Preset::PortWatchSeriesX, 0u32, "Low"),
             (Preset::PortWatchSeriesS, 0u32, "Low"),
+            (Preset::PortWatchShortSeriesX, 0u32, "Low"),
+            (Preset::PortWatchShortSeriesS, 0u32, "Low"),
         ] {
             let mut raw = sample_raw();
             let (output, profile, render) = preset.target().unwrap();
@@ -1267,6 +1322,8 @@ pub(crate) mod tests {
         for (preset, out, render, profile) in [
             (Preset::PortWatchSeriesX, [3840u32, 2160u32], [2560, 1440], SERIES_X_PROFILE),
             (Preset::PortWatchSeriesS, [1920, 1080], [1280, 720], SERIES_S_PROFILE),
+            (Preset::PortWatchShortSeriesX, [3840, 2160], [2560, 1440], SERIES_X_PROFILE),
+            (Preset::PortWatchShortSeriesS, [1920, 1080], [1280, 720], SERIES_S_PROFILE),
         ] {
             let mut raw = sample_raw();
             raw.block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET+4].copy_from_slice(&profile.to_le_bytes());
