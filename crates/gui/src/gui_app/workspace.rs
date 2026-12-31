@@ -1013,7 +1013,7 @@ impl CompanionApp {
                         0 if kind == 1 => "720p → 1080p · Series S · RT Low",
                         0 => "1080p · Series S",
                         1 => "1440p · Series X",
-                        2 => "1440p → 4K · Series X · RT Ultra",
+                        2 => "1440p → 4K · Series X · RT Low",
                         _ => "Use the port’s own resolution",
                     },
                 );

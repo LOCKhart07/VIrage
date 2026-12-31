@@ -2865,7 +2865,7 @@ mod tests {
             block[BASE_PROFILE_OFFSET..BASE_PROFILE_OFFSET + 4].copy_from_slice(&profile.to_le_bytes());
             put(&mut block, "video.resolutionFullscreen", &[output[0].to_le_bytes(), output[1].to_le_bytes()].concat());
             put(&mut block, "advanced.scalingMode", &0u32.to_le_bytes());
-            let rt = if preset == Preset::PortWatchSeriesX { 3u32 } else { 0 };
+            let rt = 0u32; // Low
             put(&mut block, "advanced.rtDirectionalShadows", &rt.to_le_bytes());
             put(&mut block, "advanced.rtLocalShadows", &rt.to_le_bytes());
             let snap = Snapshot::decode(&Raw {

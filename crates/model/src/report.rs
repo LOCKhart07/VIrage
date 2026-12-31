@@ -923,7 +923,7 @@ pub fn definitions_json() -> Value {
     definitions_for(false)
 }
 
-pub(crate) const PORTWATCH_RT_RULE: &str = ", directional and local RT shadows Ultra on Series X or Low on Series S";
+pub(crate) const PORTWATCH_RT_RULE: &str = ", directional and local RT shadows Low";
 
 pub(crate) fn definitions_for(portwatch: bool) -> Value {
     let rules = if portwatch {

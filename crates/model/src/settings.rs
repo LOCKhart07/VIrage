@@ -655,8 +655,7 @@ impl Preset {
     /// Both ray-traced shadow quality fields must match this level.
     pub fn rt_shadow_quality(self) -> Option<&'static str> {
         match self {
-            Self::PortWatchSeriesX => Some("Ultra"),
-            Self::PortWatchSeriesS => Some("Low"),
+            Self::PortWatchSeriesX | Self::PortWatchSeriesS => Some("Low"),
             _ => None,
         }
     }
@@ -1226,7 +1225,7 @@ pub(crate) mod tests {
     #[test]
     fn portwatch_checks_each_rt_shadow_and_rejects_unknown_levels() {
         for (preset, level, required) in [
-            (Preset::PortWatchSeriesX, 3u32, "Ultra"),
+            (Preset::PortWatchSeriesX, 0u32, "Low"),
             (Preset::PortWatchSeriesS, 0u32, "Low"),
         ] {
             let mut raw = sample_raw();
@@ -1240,7 +1239,7 @@ pub(crate) mod tests {
             let good = Snapshot::decode(&raw).unwrap();
             assert!(snapshot_problems(&good, preset).is_empty());
             for (key, label) in [("advanced.rtDirectionalShadows", "directional"), ("advanced.rtLocalShadows", "local")] {
-                for (other, text) in [(2u32, "High"), (99, "99")] {
+                for (other, text) in [(2u32, "High"), (3, "Ultra"), (99, "99")] {
                     put(&mut raw.block, key, &other.to_le_bytes());
                     let bad = Snapshot::decode(&raw).unwrap();
                     let expected = format!("RT {label} shadows {text}, expected {required}");
@@ -1274,7 +1273,7 @@ pub(crate) mod tests {
             raw.output = out;
             raw.render = render;
             put(&mut raw.block, "video.resolutionFullscreen", &[out[0].to_le_bytes(), out[1].to_le_bytes()].concat());
-            let rt = if preset == Preset::PortWatchSeriesX { 3u32 } else { 0 };
+            let rt = 0u32; // Low
             put(&mut raw.block, "advanced.rtDirectionalShadows", &rt.to_le_bytes());
             put(&mut raw.block, "advanced.rtLocalShadows", &rt.to_le_bytes());
             let scaled = Snapshot::decode(&raw).unwrap();
