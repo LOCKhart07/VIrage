@@ -193,7 +193,7 @@ fn register_commands(host: Host) -> Result<(), String> {
     let run = host.register_command(
         "benchmark-run",
         "Start in a new game without saves and fly the benchmark, or one of its presets. Only before the title starts.",
-        r#"[{"name":"preset","type":"choice","values":["portwatch-series-x","portwatch-series-s"],"required":false}]"#,
+        r#"[{"name":"preset","type":"choice","values":["portwatch-short-series-x","portwatch-series-x","portwatch-short-series-s","portwatch-series-s"],"required":false}]"#,
         move |args| {
             request_automatic(host.title_base(), &HostCode(host), preset_of(args)?).map(|()| "asked for".into())
         },
@@ -284,8 +284,9 @@ mod tests {
             .lines()
             .filter_map(|line| line.strip_prefix("id = \"")?.strip_suffix('"'))
             .collect();
-        let known: Vec<Option<Preset>> = ids.iter().map(|id| preset_of(&[id]).unwrap()).collect();
-        assert_eq!(known, [Some(Preset::PortWatchSeriesX), Some(Preset::PortWatchSeriesS)]);
+        let mut known: Vec<Preset> = ids.iter().map(|id| preset_of(&[id]).unwrap().unwrap()).collect();
+        known.sort_by_key(|preset| Preset::ALL.iter().position(|p| p == preset));
+        assert!(known.iter().eq(Preset::ALL.iter().filter(|p| p.is_portwatch())), "{known:?}");
         assert_eq!(preset_of(&[]), Ok(None));
         assert!(preset_of(&["1440p-high"]).is_err());
     }

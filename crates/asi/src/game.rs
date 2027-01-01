@@ -13,6 +13,8 @@
 //!   bits (the upper register bits are then defined whatever the callee
 //!   reads); they are called on the script thread only.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use virage_model::math::{Vec3, build_basis_roll, pack_world_pos, unpack_world_pos};
 
 use crate::engine::CameraWrite;
@@ -113,6 +115,8 @@ pub struct Title {
     startup: Option<StartupEntries>,
     /// Only when every `title::idle` site and global checked out.
     idle: bool,
+    /// The idle-camera timer last checked to be writable (0: none yet).
+    idle_timer_checked: AtomicUsize,
 }
 
 impl Title {
@@ -140,6 +144,7 @@ impl Title {
                     ),
                 }),
                 idle,
+                idle_timer_checked: AtomicUsize::new(0),
             }
         }
     }
@@ -540,7 +545,22 @@ impl EnvAccess for Title {
             return false;
         }
         let director = director as usize;
-        mem::write_bytes(director + title::idle::TIMER, &0u32.to_le_bytes());
+        let timer = director + title::idle::TIMER;
+        // This runs on every frame of a run, and `VirtualQuery` (also inside
+        // `WriteProcessMemory`) walks the whole region: milliseconds on the
+        // title's large heaps. So the range is checked once per director.
+        if self.idle_timer_checked.load(Ordering::Relaxed) != timer {
+            if !mem::range_writable(timer, 4) {
+                return false;
+            }
+            self.idle_timer_checked.store(timer, Ordering::Relaxed);
+        }
+        if mem::read_u32(timer).is_some_and(|ms| ms != 0) {
+            // SAFETY: aligned field of the director the title's global points
+            // to now; checked writable above and readable just now. Script
+            // thread, where the title itself may use the director.
+            unsafe { (timer as *mut u32).write_volatile(0) };
+        }
         mem::read_u8(director + title::idle::ACTIVE) == Some(1)
     }
 }
@@ -667,6 +687,23 @@ mod tests {
         // SAFETY: inside `director`.
         unsafe { director.as_ptr().cast_mut().cast::<u8>().add(idle::ACTIVE).write_volatile(1) };
         assert!(t.reset_idle_timer(), "still showing on this tick");
+        // The checked range is remembered, and checked again for a new director.
+        let checked = || t.idle_timer_checked.load(Ordering::Relaxed);
+        assert_eq!(checked(), director.as_ptr() as usize + idle::TIMER);
+        let mut second = vec![0u32; 0x400];
+        second[idle::TIMER / 4] = 5;
+        // SAFETY: inside `global`.
+        unsafe { global.as_mut_ptr().write_volatile(second.as_ptr() as u64) };
+        assert!(!t.reset_idle_timer());
+        assert_eq!(checked(), second.as_ptr() as usize + idle::TIMER);
+        // SAFETY: inside `second`.
+        assert_eq!(unsafe { second.as_ptr().add(idle::TIMER / 4).read_volatile() }, 0);
+        // Code is not writable: refused, not written.
+        let code = Title::startup_available as *const () as usize & !7;
+        // SAFETY: inside `global`.
+        unsafe { global.as_mut_ptr().write_volatile((code - idle::TIMER / 8 * 8) as u64) };
+        assert!(!t.reset_idle_timer());
+        assert_eq!(checked(), second.as_ptr() as usize + idle::TIMER);
     }
 
     /// The start-up access of the real `Title` over a synthetic image in this

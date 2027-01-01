@@ -3,9 +3,9 @@
 # really uses before it flies. The upscaler is the player's: PengVIn renders at
 # the full output size without one, and these presets need a lower one.
 [[preset]]
-id = "portwatch-series-x"
-name = "PortWatch Series X"
-description = "The PortWatch reference track, seven routes at 4K with Series X settings, about 25 minutes. Keeps your upscaler, which can’t be off."
+id = "portwatch-short-series-x"
+name = "PortWatch X short"
+description = "Only the downtown route of the PortWatch test, at 4K with Series X settings, about 4 minutes. Keeps your upscaler, which can’t be off."
 
 [preset.settings]
 title.console = "series-x"
@@ -15,13 +15,45 @@ display.upscaler_quality = "quality"
 display.frame_generation = "off"
 graphics.preset = "series_x"
 graphics.motion_blur = false
-graphics.rt_directional_shadows = "ultra"
-graphics.rt_local_shadows = "ultra"
+graphics.rt_directional_shadows = "low"
+graphics.rt_local_shadows = "low"
+
+[[preset]]
+id = "portwatch-series-x"
+name = "PortWatch Series X"
+description = "The full PortWatch test, seven routes at 4K with Series X settings, about 25 minutes. Keeps your upscaler, which can’t be off."
+
+[preset.settings]
+title.console = "series-x"
+display.output = "3840x2160"
+display.render_scale = 0.6667
+display.upscaler_quality = "quality"
+display.frame_generation = "off"
+graphics.preset = "series_x"
+graphics.motion_blur = false
+graphics.rt_directional_shadows = "low"
+graphics.rt_local_shadows = "low"
+
+[[preset]]
+id = "portwatch-short-series-s"
+name = "PortWatch S short"
+description = "Only the downtown route of the PortWatch test, at 1080p with Series S settings, about 4 minutes. Keeps your upscaler, which can’t be off."
+
+[preset.settings]
+title.console = "series-s"
+display.output = "1920x1080"
+display.render_scale = 0.6667
+display.upscaler_quality = "quality"
+display.frame_generation = "off"
+graphics.preset = "series_s"
+graphics.motion_blur = false
+graphics.rt_directional_shadows = "low"
+graphics.rt_local_shadows = "low"
 
 [[preset]]
 id = "portwatch-series-s"
 name = "PortWatch Series S"
-description = "The PortWatch reference track, seven routes at 1080p with Series S settings, about 25 minutes. Keeps your upscaler, which can’t be off."
+description = "The full PortWatch test, seven routes at 1080p with Series S settings, about 25 minutes. Keeps your upscaler, which can’t be off."
 
 [preset.settings]
 title.console = "series-s"

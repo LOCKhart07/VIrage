@@ -31,9 +31,11 @@ and no save is loaded or written.
 ### PortWatch presets
 
 `--benchmark-preset portwatch-series-x` (or `-s`) flies the seven routes of the
-PortWatch reference track instead, about 25 minutes. PengVIn sets the graphics
-settings listed in [`benchmarks.toml`](benchmarks.toml) for that run only, and
-the track is built into the mod. An upscaler must be on.
+PortWatch reference track instead, about 25 minutes.
+`portwatch-short-series-x` (or `-s`) flies only its downtown route, about 4
+minutes; [never compare the two](../../docs/portwatch.md#short-runs). PengVIn
+sets the graphics settings listed in [`benchmarks.toml`](benchmarks.toml) for
+that run only, and the tracks are built into the mod. An upscaler must be on.
 
 VIrage reads the settings in effect first. If one is wrong, it does not fly:
 the run ends at once, says which and exits with PengVIn's code 15.

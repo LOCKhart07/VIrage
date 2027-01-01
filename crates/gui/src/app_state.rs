@@ -257,8 +257,8 @@ impl RunSettings {
     /// Keep a PortWatch track together in one launch. Each pass gets its own
     /// warm-up, measured run and result directory.
     pub fn apply_preset(&mut self) {
-        if self.preset.is_portwatch() {
-            self.route = virage_model::track::REFERENCE_PATH.to_owned();
+        if let Some(track) = self.preset.portwatch_track() {
+            self.route = track.path.to_owned();
             self.proof_screenshots = true;
             self.measured_runs = 1;
             self.prewarm_first = true;
@@ -714,6 +714,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn portwatch_presets_bring_their_own_track_and_give_the_route_back() {
+        let mut s = RunSettings { measured_runs: 5, ..RunSettings::default() };
+        let route = s.route.clone();
+        for preset in [Preset::PortWatchSeriesX, Preset::PortWatchShortSeriesX, Preset::PortWatchShortSeriesS] {
+            s.select_preset(preset);
+            let track = preset.portwatch_track().unwrap();
+            assert_eq!((s.route.as_str(), s.measured_runs, s.prewarm_first), (track.path, 1, true));
+            // Saved and loaded again, the App still flies the same thing.
+            let back = RunSettings::from_json(&s.to_json());
+            assert_eq!((back.preset, back.route), (preset, s.route.clone()));
+        }
+        s.select_preset(Preset::High1440);
+        assert_eq!(s.route, route);
+        assert!(!s.proof_screenshots);
     }
 
     #[test]

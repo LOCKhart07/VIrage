@@ -671,11 +671,15 @@ impl SeriesRunner {
                         push_log("  completed (exit code 0).".to_owned());
                     }
                     Some(st) => {
-                        if st.code() == Some(21) && step.env.iter().any(|(key, value)| {
-                            key == "VIRAGE_PRESET" && virage_model::settings::Preset::parse(value)
-                                .is_some_and(|p| p.is_portwatch())
-                        }) {
-                            push_log("  PortWatch: a pass failed (21). Check each pass folder. If only pass 7 failed, the first six can still qualify.".into());
+                        let preset = step.env.iter().find(|(key, _)| key == "VIRAGE_PRESET")
+                            .and_then(|(_, value)| virage_model::settings::Preset::parse(value))
+                            .filter(|p| p.is_portwatch());
+                        if let Some(preset) = preset.filter(|_| st.code() == Some(21)) {
+                            push_log(if preset.is_portwatch_short() {
+                                "  PortWatch: the run is not valid (21). The report in the pass folder says why.".into()
+                            } else {
+                                "  PortWatch: a pass failed (21). Check each pass folder. If only pass 7 failed, the first six can still qualify.".into()
+                            });
                         }
                         let code = st
                             .code()
@@ -853,7 +857,7 @@ mod tests {
 
     #[test]
     fn portwatch_overrides_stale_profile_and_launches_exactly_once() {
-        for preset in [Preset::PortWatchSeriesX, Preset::PortWatchSeriesS] {
+        for preset in Preset::ALL.into_iter().filter(|p| p.is_portwatch()) {
             let settings = RunSettings {
                 preset, measured_runs: 8, prewarm_first: false,
                 run_mode: RunMode::FreshProcessPerRun, ..RunSettings::default()
@@ -863,7 +867,7 @@ mod tests {
             let config = apply_step_env(&steps[0]);
             assert_eq!(config.preset, preset);
             assert!(config.proof_screenshots);
-            assert_eq!(config.route, Path::new(virage_model::track::REFERENCE_PATH));
+            assert_eq!(config.route, Path::new(preset.portwatch_track().unwrap().path));
             assert_eq!((config.warmup_runs, config.measured_runs), (Some(1), 1));
             let gui = RunSettings::from_json(&settings.to_json());
             assert_eq!(gui.run_mode, RunMode::SameSession);
